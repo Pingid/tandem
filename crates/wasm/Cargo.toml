@@ -6,7 +6,7 @@ publish = false
 description = "wasm-bindgen layer for tandem: the `JsClient` JS class and storage helpers. An app's own cdylib exports an `open` that builds one."
 
 # wasm-only, so native workspace builds skip all of this.
-[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+[dependencies]
 tandem-ops = { path = "../ops" }
 serde = "1.0.229"
 serde_json = "1.0.154"
