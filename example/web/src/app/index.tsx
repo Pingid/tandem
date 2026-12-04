@@ -1,0 +1,182 @@
+import { createEffect, createSignal, For, Show } from "solid-js";
+import { log, pull, say, useCollection, useStore, type Collection } from "../tandem";
+
+const users = ["alice", "bob"];
+
+export const App = (props: { user: string }) => {
+  const store = useStore();
+  const [showMovies, setShowMovies] = createSignal(true);
+
+  const queryLocal = async () => {
+    const movies = await store.queryLocal("media.movies", {});
+    say(`queryLocal media.movies → ${movies.map((m) => m.title).join(", ") || "(empty)"}`);
+  };
+
+  return (
+    <main class="mx-auto flex max-w-4xl flex-col gap-5 p-4 text-sm text-zinc-800 sm:p-8 dark:text-zinc-200">
+      <header class="flex flex-wrap items-baseline justify-between gap-2">
+        <h1 class="text-xl font-semibold">
+          tandem <span class="font-normal text-zinc-500">as {props.user}</span>
+        </h1>
+        <nav class="flex gap-1">
+          <For each={users}>
+            {(u) => (
+              <a
+                href={`?user=${u}`}
+                class={[
+                  "rounded-full px-3 py-1",
+                  {
+                    "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900": u === props.user,
+                    "hover:bg-zinc-200 dark:hover:bg-zinc-800": u !== props.user,
+                  },
+                ]}
+              >
+                {u}
+              </a>
+            )}
+          </For>
+        </nav>
+      </header>
+
+      <p class="text-zinc-500">
+        Server replies take 400ms. Hide then show “My movies”: its cached rows render at once, then
+        the server revalidates them. Every panel reads the same local table, so one fetch can update
+        several. “Synced” never fetches: <code>media</code> is synced, and it re-renders when a pull
+        (on load, after every mutation, or the Pull button) writes to the table.
+      </p>
+
+      <AddForm />
+
+      <div class="flex flex-wrap gap-2">
+        <Button onClick={() => setShowMovies((s) => !s)}>{showMovies() ? "Hide" : "Show"} “My movies”</Button>
+        <Button onClick={() => store.refetch()}>Refetch all</Button>
+        <Button onClick={queryLocal}>queryLocal media.movies</Button>
+        <Button onClick={() => void pull()}>Pull</Button>
+      </div>
+
+      <div class="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <Show when={showMovies()} fallback={<Panel title="My movies" note="unsubscribed" />}>
+          <MediaPanel title="My movies" op="media.my_movies" />
+        </Show>
+        <MediaPanel title="All my media" op="media.mine" removable />
+        <MediaPanel title="Synced (watch, no fetch)" op="media.mine" local />
+      </div>
+
+      <EventLog />
+    </main>
+  );
+};
+
+/** One subscription, alive while this component is mounted. */
+const MediaPanel = (props: { title: string; op: Collection; removable?: boolean; local?: boolean }) => {
+  const store = useStore();
+  const rows = useCollection(props.op, {}, { local: props.local });
+  let list: HTMLUListElement | undefined;
+
+  // Flash the list whenever the rows change.
+  createEffect(rows, () => {
+    list?.animate([{ backgroundColor: "rgb(250 204 21 / 0.3)" }, { backgroundColor: "transparent" }], 600);
+  });
+
+  return (
+    <Panel title={props.title} note={`${rows().length} rows`}>
+      <ul ref={list} class="-mx-2 rounded-md">
+        <For each={rows()} fallback={<li class="px-2 py-1 text-zinc-400">nothing yet</li>}>
+          {(m) => (
+            <li class="flex items-center justify-between rounded px-2 py-1 hover:bg-zinc-100 dark:hover:bg-zinc-800/60">
+              <span>
+                {m.title} <span class="text-zinc-400">{m.kind ? "show" : "movie"}</span>
+              </span>
+              <Show when={props.removable}>
+                <button
+                  class="rounded px-2 text-zinc-400 hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-950"
+                  title="Remove"
+                  onClick={() => store.call("media.remove", { id: m.id })}
+                >
+                  ×
+                </button>
+              </Show>
+            </li>
+          )}
+        </For>
+      </ul>
+    </Panel>
+  );
+};
+
+const AddForm = () => {
+  const store = useStore();
+  const [busy, setBusy] = createSignal(false);
+
+  const submit = async (e: SubmitEvent) => {
+    e.preventDefault();
+    const form = e.currentTarget as HTMLFormElement;
+    const data = new FormData(form);
+    const title = String(data.get("title")).trim();
+    if (!title) return;
+    setBusy(true);
+    try {
+      await store.call("media.add", { id: crypto.randomUUID(), title, kind: Number(data.get("kind")) });
+      say(`added ${title}`);
+      form.reset();
+    } catch (err) {
+      say(`add failed: ${(err as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form onSubmit={submit} class="flex flex-wrap gap-2">
+      <input
+        name="title"
+        placeholder="Title"
+        required
+        class="min-w-0 flex-1 rounded-md border border-zinc-300 bg-transparent px-3 py-1.5 dark:border-zinc-700"
+      />
+      <select name="kind" class="rounded-md border border-zinc-300 bg-transparent px-2 dark:border-zinc-700">
+        <option value="0">movie</option>
+        <option value="1">show</option>
+      </select>
+      <button
+        disabled={busy()}
+        class="rounded-md bg-zinc-900 px-4 py-1.5 font-medium text-white disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900"
+      >
+        {busy() ? "Adding…" : "Add"}
+      </button>
+    </form>
+  );
+};
+
+const EventLog = () => (
+  <Panel title="Events" note="newest first">
+    <ol class="max-h-64 overflow-auto font-mono text-xs">
+      <For each={log()}>
+        {(line) => (
+          <li class="flex gap-3 py-0.5">
+            <span class="shrink-0 text-zinc-400 tabular-nums">{line.at.toFixed(2)}s</span>
+            <span class="break-all">{line.text}</span>
+          </li>
+        )}
+      </For>
+    </ol>
+  </Panel>
+);
+
+const Panel = (props: { title: string; note?: string; children?: any }) => (
+  <section class="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+    <h2 class="mb-2 flex justify-between font-medium">
+      {props.title} <span class="font-normal text-zinc-400">{props.note}</span>
+    </h2>
+    {props.children}
+  </section>
+);
+
+const Button = (props: { onClick: () => void; children: any }) => (
+  <button
+    onClick={props.onClick}
+    class="rounded-md border border-zinc-300 px-3 py-1.5 hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+  >
+    {props.children}
+  </button>
+);

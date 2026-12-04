@@ -1,0 +1,182 @@
+//! What an app writes: tables, ops, and one `ops()` registry. The server
+//! dispatches through it; the client (native or wasm) is built with it too.
+
+use serde::{Deserialize, Serialize};
+
+use tandem::op::{Collection, Mutation, Op, Query, collection, mutation, query};
+use tandem::rusqlite::{Connection, Transaction, params};
+use tandem::schema::{Integer, Sql, Table, TableDef, Text};
+use tandem::sync::{SyncEngine, SyncTable};
+use tandem::{Ctx, Filter, Result, Router};
+
+#[cfg(not(target_family = "wasm"))]
+mod server;
+#[cfg(not(target_family = "wasm"))]
+pub use server::start_server;
+
+/// Every op, for both sides: the server dispatches through it, the wasm
+/// client runs collections locally with it. One definition, so they agree.
+pub fn ops() -> Router {
+    let engine = SyncEngine::new();
+    Router::new()
+        .bundle(query::<Movies>())
+        .bundle(mutation::<AddMedia>())
+        .bundle(mutation::<RemoveMedia>())
+        .bundle(collection::<MyMovies>())
+        .bundle(collection::<MyMedia>())
+        // `sync.pull`: every row of `media` the user may see, kept current.
+        .bundle(engine.sync::<Media>())
+}
+
+/// The app's own tables, on both sides. The server then runs `ops().install(db)`.
+pub fn migrate(db: &Connection) -> Result<()> {
+    db.execute_batch(&Sql::create_table(&Media::table_def()))?;
+    Ok(())
+}
+
+/// Who is asking: set by the server from auth, by the client from `open`.
+#[derive(Clone, Debug)]
+pub struct User(pub String);
+
+// ---- tables -----------------------------------------------------------------
+
+/// A full row: what collections cache.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+pub struct Media {
+    pub id: String,
+    pub user_id: String,
+    pub kind: i64,
+    pub title: String,
+}
+
+impl TableDef for Media {
+    fn table_def() -> Table {
+        Table::new("media")
+            .column::<Text>("id")
+            .column::<Text>("user_id")
+            .column::<Integer>("kind")
+            .column::<Text>("title")
+            .primary_key("id")
+    }
+}
+
+impl SyncTable for Media {
+    fn scope(cx: &Ctx) -> Result<Filter> {
+        let User(id) = cx.require()?;
+        Ok(Filter::new("user_id = ?", [id.clone()]))
+    }
+}
+
+// ---- collections --------------------------------------------------------------
+
+/// The user's movies.
+#[derive(Serialize, Deserialize, ts_rs::TS)]
+pub struct MyMovies {}
+
+impl Op for MyMovies {
+    const NAME: &'static str = "media.my_movies";
+    type Output = Vec<Media>;
+}
+
+impl Collection for MyMovies {
+    type Row = Media;
+
+    fn filter(&self, cx: &Ctx) -> Result<Filter> {
+        let User(id) = cx.require()?;
+        Ok(Filter::new("user_id = ? AND kind = 0", [id.clone()]))
+    }
+}
+
+/// All the user's media: overlaps `MyMovies`.
+#[derive(Serialize, Deserialize, ts_rs::TS)]
+pub struct MyMedia {}
+
+impl Op for MyMedia {
+    const NAME: &'static str = "media.mine";
+    type Output = Vec<Media>;
+}
+
+impl Collection for MyMedia {
+    type Row = Media;
+
+    fn filter(&self, cx: &Ctx) -> Result<Filter> {
+        let User(id) = cx.require()?;
+        Ok(Filter::new("user_id = ?", [id.clone()]))
+    }
+}
+
+// ---- queries ----------------------------------------------------------------
+
+/// A plain query: a projection, runnable locally or remotely.
+#[derive(Serialize, Deserialize, ts_rs::TS)]
+pub struct Movies {}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
+pub struct Movie {
+    pub id: String,
+    pub title: String,
+}
+
+impl Op for Movies {
+    const NAME: &'static str = "media.movies";
+    type Output = Vec<Movie>;
+}
+
+impl Query for Movies {
+    fn run(&self, cx: &Ctx, db: &Connection) -> Result<Vec<Movie>> {
+        let mut stmt = db.prepare("SELECT id, title FROM media WHERE user_id = ? AND kind = 0")?;
+        let User(id) = cx.require()?;
+        let rows = stmt.query_map(params![id], |r| {
+            Ok(Movie {
+                id: r.get(0)?,
+                title: r.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<tandem::rusqlite::Result<_>>()?)
+    }
+}
+
+// ---- mutations ----------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, ts_rs::TS)]
+pub struct AddMedia {
+    pub id: String,
+    pub kind: i64,
+    pub title: String,
+}
+
+impl Op for AddMedia {
+    const NAME: &'static str = "media.add";
+    type Output = ();
+}
+
+impl Mutation for AddMedia {
+    fn apply(&self, cx: &Ctx, tx: &Transaction) -> Result<()> {
+        tx.execute(
+            "INSERT INTO media (id, user_id, kind, title) VALUES (?, ?, ?, ?)",
+            params![self.id, cx.require::<User>()?.0, self.kind, self.title],
+        )?;
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize, ts_rs::TS)]
+pub struct RemoveMedia {
+    pub id: String,
+}
+
+impl Op for RemoveMedia {
+    const NAME: &'static str = "media.remove";
+    type Output = bool;
+}
+
+impl Mutation for RemoveMedia {
+    fn apply(&self, cx: &Ctx, tx: &Transaction) -> Result<bool> {
+        // Scoped: you can only remove your own.
+        let n = tx.execute(
+            "DELETE FROM media WHERE id = ? AND user_id = ?",
+            params![self.id, cx.require::<User>()?.0],
+        )?;
+        Ok(n > 0)
+    }
+}

@@ -1,0 +1,423 @@
+//! Client side, sans-IO: a synchronous state machine. The app subscribes and
+//! reads snapshots; the transport feeds `receive` and drains `poll_outgoing`;
+//! the UI drains `poll_event`. No async, no runtime, no transport in here.
+//!
+//! TODO: dedup identical subscriptions (same NAME + args) with a refcount.
+//! TODO: an optional async adapter (`Map<ReqId, resolve>`) for awaiting calls.
+
+use std::any::Any;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::marker::PhantomData;
+
+use rusqlite::Connection;
+use tandem_schema::{Table, TableDef};
+
+use crate::op::{Collection, Mutation, Op, Query};
+use crate::router::{Kind, Router};
+use crate::sql::{self, Filter, RawRow};
+use crate::wire::{ClientMsg, ReqId, ServerMsg};
+use crate::{Ctx, Result};
+
+pub type SubId = u64;
+
+/// What the UI is told. Carries ids only: read the data with `get` / `take`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// A subscription's rows changed; `get` returns the new snapshot.
+    Changed(SubId),
+    /// A call or mutation finished; `take` returns its result.
+    Done(ReqId),
+    /// The server refused a subscription's fetch. The cached rows still stand.
+    Error { sub: SubId, message: String },
+    /// A call nobody awaits failed: an `on_refetch` op (a background sync pull).
+    Failed { op: String, message: String },
+}
+
+/// Typed handle to a subscription.
+pub struct Sub<C> {
+    pub id: SubId,
+    _c: PhantomData<fn() -> C>,
+}
+
+/// Typed handle to an in-flight call or mutation.
+pub struct Req<O> {
+    pub id: ReqId,
+    _o: PhantomData<fn() -> O>,
+}
+
+type Decode = fn(Vec<RawRow>) -> Result<Box<dyn Any>>;
+
+struct SubState {
+    op: &'static str,
+    args: serde_json::Value,
+    table: Table,
+    filter: Filter,
+    /// Last rows seen, for change detection.
+    raw: Vec<RawRow>,
+    /// The same rows as `Vec<C::Row>`, so `get` can hand out a stable `&[Row]`.
+    snapshot: Box<dyn Any>,
+    decode: Decode,
+    /// False for `watch`: local only, never fetched.
+    remote: bool,
+}
+
+enum Pending {
+    Sub(SubId),
+    Call,
+    Mutation,
+    /// A [`Custom`](crate::op::Custom) op: its reply goes through the op's `apply` first.
+    /// `quiet` ones (from `refetch_all`) leave no result to `take`.
+    Custom {
+        op: &'static str,
+        quiet: bool,
+    },
+}
+
+pub struct Client {
+    pub cx: Ctx,
+    /// The local cache.
+    pub db: Connection,
+    /// The same registry the server uses: for by-name calls and local queries.
+    ops: Router,
+    next_id: u64,
+    subs: BTreeMap<SubId, SubState>,
+    inflight: HashMap<ReqId, Pending>,
+    done: HashMap<ReqId, std::result::Result<serde_json::Value, String>>,
+    outbox: VecDeque<ClientMsg>,
+    events: VecDeque<Event>,
+}
+
+impl Client {
+    pub fn new(cx: Ctx, db: Connection, ops: Router) -> Self {
+        Self {
+            cx,
+            db,
+            ops,
+            next_id: 0,
+            subs: Default::default(),
+            inflight: Default::default(),
+            done: Default::default(),
+            outbox: Default::default(),
+            events: Default::default(),
+        }
+    }
+
+    // ---- app -> client --------------------------------------------------------
+
+    /// Start watching a collection. `get` works immediately (cached rows, maybe
+    /// empty); a fetch is queued and `Changed` fires if the server differs.
+    pub fn subscribe<C: Collection>(&mut self, c: &C) -> Result<Sub<C>> {
+        let decode: Decode = |raw| Ok(Box::new(sql::rows_as::<C::Row>(raw)?) as Box<dyn Any>);
+        let args = serde_json::to_value(c)?;
+        let id = self.add_sub(
+            C::NAME,
+            args,
+            C::Row::table_def(),
+            c.filter(&self.cx)?,
+            decode,
+            true,
+        )?;
+        Ok(Sub {
+            id,
+            _c: PhantomData,
+        })
+    }
+
+    /// Like `subscribe`, but never asks the server: for tables something else
+    /// fills (sync). `Changed` fires whenever a reply writes to the table.
+    pub fn watch<C: Collection>(&mut self, c: &C) -> Result<Sub<C>> {
+        let decode: Decode = |raw| Ok(Box::new(sql::rows_as::<C::Row>(raw)?) as Box<dyn Any>);
+        let args = serde_json::to_value(c)?;
+        let id = self.add_sub(
+            C::NAME,
+            args,
+            C::Row::table_def(),
+            c.filter(&self.cx)?,
+            decode,
+            false,
+        )?;
+        Ok(Sub {
+            id,
+            _c: PhantomData,
+        })
+    }
+
+    /// Replies still in flight for it are ignored when they arrive.
+    pub fn unsubscribe<C>(&mut self, h: Sub<C>) {
+        self.unsubscribe_raw(h.id);
+    }
+
+    /// Current snapshot. Same slice until the next `Changed(h.id)`.
+    pub fn get<C: Collection>(&self, h: &Sub<C>) -> &[C::Row] {
+        self.subs
+            .get(&h.id)
+            .and_then(|s| s.snapshot.downcast_ref::<Vec<C::Row>>())
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Run a query against the local cache, right now.
+    pub fn query_local<Q: Query>(&self, q: &Q) -> Result<Q::Output> {
+        q.run(&self.cx, &self.db)
+    }
+
+    /// Run a registered op on the server. Result arrives as `Done(id)`; read it
+    /// with `take`. Mutations refetch everything when they land (see `refetch_all`);
+    /// custom ops write their reply into the cache first.
+    /// TODO: refetch only subscriptions on tables the mutation touched,
+    /// or have the reply carry the changed rows directly.
+    pub fn call<O: Op>(&mut self, op: &O) -> Result<Req<O>> {
+        let id = self.call_raw(O::NAME, serde_json::to_value(op)?)?;
+        Ok(Req {
+            id,
+            _o: PhantomData,
+        })
+    }
+
+    /// `call`, for mutations (reads better at the call site).
+    pub fn mutate<M: Mutation>(&mut self, m: &M) -> Result<Req<M>> {
+        self.call(m)
+    }
+
+    /// The result of a finished call, once.
+    pub fn take<O: Op>(&mut self, req: &Req<O>) -> Option<Result<O::Output>> {
+        Some(match self.done.remove(&req.id)? {
+            Ok(v) => serde_json::from_value(v).map_err(Into::into),
+            Err(message) => Err(anyhow::anyhow!(message)),
+        })
+    }
+
+    // ---- the same, by name (for JS) ---------------------------------------------
+
+    /// `subscribe`, for a collection registered in `ops`.
+    pub fn subscribe_raw(&mut self, op: &str, args: serde_json::Value) -> Result<SubId> {
+        let (name, entry) = self.ops.entry(op)?;
+        let Kind::Collection(locate) = entry.kind else {
+            anyhow::bail!("{op:?} is not a collection");
+        };
+        let (table, filter) = locate(&self.cx, args.clone())?;
+        let decode: Decode = |raw| Ok(Box::new(raw) as Box<dyn Any>);
+        self.add_sub(name, args, table, filter, decode, true)
+    }
+
+    /// `watch`, for a collection registered in `ops`.
+    pub fn watch_raw(&mut self, op: &str, args: serde_json::Value) -> Result<SubId> {
+        let (name, entry) = self.ops.entry(op)?;
+        let Kind::Collection(locate) = entry.kind else {
+            anyhow::bail!("{op:?} is not a collection");
+        };
+        let (table, filter) = locate(&self.cx, args.clone())?;
+        let decode: Decode = |raw| Ok(Box::new(raw) as Box<dyn Any>);
+        self.add_sub(name, args, table, filter, decode, false)
+    }
+
+    pub fn unsubscribe_raw(&mut self, sub: SubId) {
+        self.subs.remove(&sub);
+    }
+
+    /// Current rows as JSON objects, for any subscription.
+    pub fn get_raw(&self, sub: SubId) -> &[RawRow] {
+        self.subs.get(&sub).map_or(&[], |s| s.raw.as_slice())
+    }
+
+    /// `call`, by name.
+    pub fn call_raw(&mut self, op: &str, args: serde_json::Value) -> Result<ReqId> {
+        self.call_as(op, args, false)
+    }
+
+    pub fn take_raw(
+        &mut self,
+        req: ReqId,
+    ) -> Option<std::result::Result<serde_json::Value, String>> {
+        self.done.remove(&req)
+    }
+
+    /// Run a registered query (or collection) against the local cache.
+    pub fn query_local_raw(&self, op: &str, args: serde_json::Value) -> Result<serde_json::Value> {
+        match self.ops.entry(op)?.1.kind {
+            Kind::Query | Kind::Collection(_) => self.ops.run(&self.cx, &self.db, op, args),
+            _ => anyhow::bail!("{op:?} only runs on the server"),
+        }
+    }
+
+    /// Re-request every subscription, and call every `Custom::on_refetch` op
+    /// (sync pulls): after a reconnect, on window focus, after a mutation.
+    pub fn refetch_all(&mut self) -> Result<()> {
+        let subs: Vec<_> = self
+            .subs
+            .iter()
+            .filter(|(_, s)| s.remote)
+            .map(|(id, s)| (*id, s.op, s.args.clone()))
+            .collect();
+        for (id, op, args) in subs {
+            self.send(Pending::Sub(id), op, args);
+        }
+        for op in self.ops.refetch_ops() {
+            self.call_as(op, serde_json::json!({}), true)?;
+        }
+        Ok(())
+    }
+
+    // ---- transport <-> client -------------------------------------------------
+
+    pub fn poll_outgoing(&mut self) -> Option<ClientMsg> {
+        self.outbox.pop_front()
+    }
+
+    pub fn receive(&mut self, msg: ServerMsg) -> Result<()> {
+        let (id, result) = match msg {
+            ServerMsg::Reply { id, output } => (id, Ok(output)),
+            ServerMsg::Error { id, message } => (id, Err(message)),
+        };
+        let Some(pending) = self.inflight.remove(&id) else {
+            return Ok(()); // unknown or stale
+        };
+
+        match pending {
+            Pending::Sub(sub) => {
+                let Some(s) = self.subs.get(&sub) else {
+                    return Ok(()); // unsubscribed while in flight
+                };
+                match result {
+                    Err(message) => self.events.push_back(Event::Error { sub, message }),
+                    Ok(output) => {
+                        let rows: Vec<RawRow> = serde_json::from_value(output)?;
+                        sql::reconcile(&self.db, &s.table, &s.filter, &rows)?;
+                        let table = s.table.name.clone();
+                        self.refresh_local(&table)?;
+                    }
+                }
+            }
+            Pending::Call => {
+                self.done.insert(id, result);
+                self.events.push_back(Event::Done(id));
+            }
+            Pending::Mutation => {
+                self.done.insert(id, result);
+                self.events.push_back(Event::Done(id));
+                self.refetch_all()?;
+            }
+            Pending::Custom { op, quiet } => {
+                let result = match result {
+                    Ok(output) => match self.apply(op, output.clone()) {
+                        Ok(()) => Ok(output),
+                        Err(e) => Err(e.to_string()),
+                    },
+                    err => err,
+                };
+                if !quiet {
+                    self.done.insert(id, result);
+                    self.events.push_back(Event::Done(id));
+                } else if let Err(message) = result {
+                    self.events.push_back(Event::Failed {
+                        op: op.into(),
+                        message,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---- client -> UI -----------------------------------------------------------
+
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    // ---- internals ------------------------------------------------------------
+
+    fn add_sub(
+        &mut self,
+        op: &'static str,
+        args: serde_json::Value,
+        table: Table,
+        filter: Filter,
+        decode: Decode,
+        remote: bool,
+    ) -> Result<SubId> {
+        let id = self.next();
+        let raw = sql::select(&self.db, &table, &filter)?;
+        let snapshot = decode(raw.clone())?;
+        self.subs.insert(
+            id,
+            SubState {
+                op,
+                args: args.clone(),
+                table,
+                filter,
+                raw,
+                snapshot,
+                decode,
+                remote,
+            },
+        );
+        if remote {
+            self.send(Pending::Sub(id), op, args);
+        }
+        Ok(id)
+    }
+
+    /// Send `op`, handled per how it was registered.
+    fn call_as(&mut self, op: &str, args: serde_json::Value, quiet: bool) -> Result<ReqId> {
+        let (name, entry) = self.ops.entry(op)?;
+        let (pending, args) = match &entry.kind {
+            Kind::Mutation => (Pending::Mutation, args),
+            Kind::Custom { prepare, .. } => {
+                let args = match prepare {
+                    Some(prepare) => prepare(&self.cx, &self.db, args)?,
+                    None => args,
+                };
+                (Pending::Custom { op: name, quiet }, args)
+            }
+            _ => (Pending::Call, args),
+        };
+        Ok(self.send(pending, name, args))
+    }
+
+    /// Run a custom op's `apply` in a transaction, then re-run what it touched.
+    fn apply(&mut self, op: &str, output: serde_json::Value) -> Result<()> {
+        let Kind::Custom {
+            apply: Some(apply), ..
+        } = &self.ops.entry(op)?.1.kind
+        else {
+            return Ok(());
+        };
+        let tx = self.db.unchecked_transaction()?;
+        let touched = apply(&self.cx, &tx, output)?;
+        tx.commit()?;
+        for table in touched {
+            self.refresh_local(&table)?;
+        }
+        Ok(())
+    }
+
+    /// Re-run every subscription on `table` against the cache; notify the changed ones.
+    /// This is what makes one fetch update every view of the same rows.
+    fn refresh_local(&mut self, table: &str) -> Result<()> {
+        for (id, s) in self.subs.iter_mut().filter(|(_, s)| s.table.name == table) {
+            let raw = sql::select(&self.db, &s.table, &s.filter)?;
+            if raw != s.raw {
+                s.snapshot = (s.decode)(raw.clone())?;
+                s.raw = raw;
+                self.events.push_back(Event::Changed(*id));
+            }
+        }
+        Ok(())
+    }
+
+    fn send(&mut self, pending: Pending, op: &str, args: serde_json::Value) -> ReqId {
+        let id = self.next();
+        self.inflight.insert(id, pending);
+        self.outbox.push_back(ClientMsg {
+            id,
+            op: op.into(),
+            args,
+        });
+        id
+    }
+
+    fn next(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+}

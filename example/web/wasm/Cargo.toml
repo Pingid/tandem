@@ -1,0 +1,23 @@
+[package]
+name = "tandem-example-wasm"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The example app's wasm crate: exports `open`, which builds a `JsClient`. Build with ./build.sh."
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+tandem-db = { path = "../../..", features = ["wasm"] }
+tandem-example = { path = "../.." }
+serde = { version = "1.0.229", features = ["derive"] }
+wasm-bindgen = "0.2.130"
+# Needed by any crate that declares an `async` #[wasm_bindgen] fn.
+wasm-bindgen-futures = "0.4"
+
+[package.metadata.wasm-pack.profile.dev]
+wasm-opt = false
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-O", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]

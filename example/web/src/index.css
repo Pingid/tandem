@@ -1,0 +1,10 @@
+@import "tailwindcss";
+
+/* Components use `dark:` text colours, so the page background must follow too. */
+:root {
+  color-scheme: light dark;
+}
+
+body {
+  @apply bg-white font-sans antialiased dark:bg-zinc-950;
+}
