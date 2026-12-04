@@ -4,7 +4,7 @@
 //   deno run --allow-net --allow-read example/web/wasm/eg.ts
 
 import init, { open } from "./pkg/tandem_example_wasm.js";
-import { httpTransport, Store } from "../../../crates/wasm/js/store.js";
+import { httpTransport, Store } from "../../../crates/ops/js/store.js";
 import type { Ops } from "./ops.gen.ts";
 
 await init();

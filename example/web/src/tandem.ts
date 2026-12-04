@@ -3,7 +3,7 @@
 
 import { createSignal, onCleanup, type Accessor } from "solid-js";
 import init, { open } from "../wasm/pkg/tandem_example_wasm.js";
-import { httpTransport, Store } from "../../../crates/wasm/js/store.js";
+import { httpTransport, Store } from "../../../crates/ops/js/store.js";
 import type { Ops } from "../wasm/ops.gen.ts";
 
 export type { Media } from "../wasm/ops.gen.ts";

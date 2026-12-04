@@ -2,6 +2,17 @@
 //! `ops().ts()` renders every arg/row/output type plus one `Ops` map that a
 //! typed JS store can check op names and payloads against.
 
+/// The JS half of the wasm client: `Store`, which owns the transport and
+/// listeners around a `JsClient`. Write it next to the generated `Ops`, so the
+/// JS always matches the Rust it drives:
+///
+/// ```ignore
+/// std::fs::write("ts/ops.gen.ts", ops().ts())?;
+/// std::fs::write("ts/store.js", tandem::ts::STORE_JS)?;
+/// ```
+#[cfg(feature = "ts")]
+pub const STORE_JS: &str = include_str!("../js/store.js");
+
 /// `ts_rs::TS` when the `ts` feature is on, nothing otherwise, so the
 /// registration methods carry the bound only when they need it.
 #[cfg(feature = "ts")]

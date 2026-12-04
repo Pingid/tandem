@@ -46,7 +46,7 @@
 
   <script type="module">
     import init, { open } from "./pkg/tandem_example_wasm.js";
-    import { Store, httpTransport } from "../../../crates/wasm/js/store.js";
+    import { Store, httpTransport } from "../../../crates/ops/js/store.js";
 
     await init();
     const user = new URLSearchParams(location.search).get("user") ?? "alice";

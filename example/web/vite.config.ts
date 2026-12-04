@@ -7,7 +7,7 @@ export default defineConfig({
   server: {
     // The example server (`cargo run -p tandem-example`).
     proxy: { "/rpc": "http://127.0.0.1:3001" },
-    // The wasm pkg and ops.gen.ts live in ./wasm, the store in ../../crates/wasm/js.
+    // The wasm pkg and ops.gen.ts live in ./wasm, the store in ../../crates/ops/js.
     fs: { allow: ["../.."] },
   },
 });

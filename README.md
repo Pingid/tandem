@@ -87,8 +87,14 @@ let ops = Router::new().bundle(engine.sync::<Media>());
 
 ## From JS
 
-`tandem::wasm` exports a `JsClient` class; `crates/wasm/js/store.js` wraps it with a
-transport and listeners, typed by the generated `ops.gen.ts`:
+`tandem::wasm` exports a `JsClient` class; `Store` (`crates/ops/js/store.js`) wraps it
+with a transport and listeners, typed by the generated `Ops`. Write both from Rust
+so the JS always matches the tandem version you build against:
+
+```rust
+std::fs::write("ts/ops.gen.ts", ops().ts())?;
+std::fs::write("ts/store.js", tandem::ts::STORE_JS)?;
+```
 
 ```ts
 const store = new Store<Ops>(await open("alice", {}), httpTransport("/rpc"));
