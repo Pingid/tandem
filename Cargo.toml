@@ -1,0 +1,28 @@
+[package]
+name = "tandem-db"
+version = "0.1.0"
+edition = "2024"
+description = "SQLite server-client framework: define ops once, run them on either side"
+
+[workspace]
+members = [".", "crates/*", "example", "example/web/wasm"]
+
+# Published as `tandem-db` (the `tandem` crate name is taken), used as `tandem`.
+[lib]
+name = "tandem"
+
+[dependencies]
+tandem-core = { path = "crates/core" }
+tandem-schema = { path = "crates/schema" }
+tandem-sync = { path = "crates/sync", optional = true }
+tandem-wasm = { path = "crates/wasm", optional = true }
+
+[features]
+default = ["sync"]
+# `tandem::sync`: local-first table sync.
+sync = ["dep:tandem-sync"]
+# `tandem::wasm`: the JS-facing client, for an app's own wasm crate. Compiles
+# to nothing off wasm32, so enabling it in a native build is harmless.
+wasm = ["dep:tandem-wasm"]
+# TypeScript generation (`Api::ts`).
+ts = ["tandem-core/ts", "tandem-sync?/ts"]

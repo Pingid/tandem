@@ -1,0 +1,19 @@
+{
+  // Type-checks the client's own files (the adapters need their frameworks
+  // installed, so they're checked where they're used). `just ts-check`.
+  "compilerOptions": {
+    "target": "es2023",
+    "module": "esnext",
+    "lib": ["ES2023", "DOM"],
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "strict": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noEmit": true,
+    "skipLibCheck": true
+  },
+  "files": ["rpc.ts", "channel.ts", "host.ts", "query.ts", "client.ts", "worker.ts"]
+}
