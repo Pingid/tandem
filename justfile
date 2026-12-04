@@ -1,0 +1,23 @@
+[default]
+[private]
+help:
+    @'{{ just_executable() }}' --justfile '{{ justfile() }}' --list
+
+# The demo: server on :3001, Solid app on http://localhost:5181/?user=alice
+[parallel]
+example: example-server example-client
+
+# Writes ops.gen.ts, then serves /rpc on :3001
+example-server:
+    cargo run -p tandem-example
+
+example-client: example-wasm
+    bun install --cwd ./example/web
+    bun run --cwd ./example/web dev:client
+
+# The example's wasm client (needs wasm-pack and zig)
+example-wasm:
+    ./example/web/wasm/build.sh
+
+test:
+    cargo test --workspace

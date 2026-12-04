@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>tandem demo</title>
+  <style>
+    :root { color-scheme: light dark; font: 15px/1.4 system-ui, sans-serif; }
+    body { max-width: 860px; margin: 24px auto; padding: 0 16px; }
+    .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    section { border: 1px solid #8884; border-radius: 8px; padding: 12px; }
+    h2 { font-size: 15px; margin: 0 0 8px; display: flex; justify-content: space-between; }
+    ul { list-style: none; margin: 0; padding: 0; min-height: 3em; }
+    li { display: flex; justify-content: space-between; padding: 2px 0; }
+    .flash { animation: flash .6s; }
+    @keyframes flash { from { background: #fd04; } }
+    small { opacity: .6; }
+    form, .bar { display: flex; gap: 8px; margin: 12px 0; flex-wrap: wrap; }
+    #log { font: 12px ui-monospace, monospace; max-height: 220px; overflow: auto; white-space: pre; }
+    @media (max-width: 600px) { .cols { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <h1>tandem <small id="who"></small></h1>
+  <p><small>Server replies take 400ms. Hide then show “My movies”: the cached rows appear
+  immediately, then the server revalidates them.</small></p>
+
+  <form id="add">
+    <input name="title" placeholder="Title" required />
+    <select name="kind"><option value="0">movie</option><option value="1">show</option></select>
+    <button>Add</button>
+  </form>
+  <div class="bar">
+    <button id="toggle">Hide “My movies”</button>
+    <button id="refetch">Refetch all</button>
+    <button id="local">query_local media.movies</button>
+  </div>
+
+  <div class="cols">
+    <section><h2>My movies <small id="movies-n"></small></h2><ul id="movies"></ul></section>
+    <section><h2>All my media <small id="all-n"></small></h2><ul id="all"></ul></section>
+  </div>
+
+  <h2 style="margin-top:16px">Events</h2>
+  <section id="log"></section>
+
+  <script type="module">
+    import init, { open } from "./pkg/tandem_example_wasm.js";
+    import { Store, httpTransport } from "../../../crates/wasm/js/store.js";
+
+    await init();
+    const user = new URLSearchParams(location.search).get("user") ?? "alice";
+    document.getElementById("who").textContent = `as ${user}`;
+
+    const store = new Store(await open(user, { persist: false }), httpTransport("/rpc", { "x-user": user }));
+    const t0 = performance.now();
+    const log = (line) => {
+      const el = document.getElementById("log");
+      el.textContent = `${((performance.now() - t0) / 1000).toFixed(2)}s  ${line}\n` + el.textContent;
+    };
+    store.onEvent = (ev) => log(JSON.stringify(ev));
+
+    // A view = a subscription + a render on change.
+    function view(op, listId, countId, withRemove) {
+      const sub = store.subscribe(op, {});
+      const render = () => {
+        const rows = store.get(sub);
+        const ul = document.getElementById(listId);
+        ul.replaceChildren(...rows.map((r) => {
+          const li = document.createElement("li");
+          li.textContent = `${r.title} (${r.kind ? "show" : "movie"})`;
+          if (withRemove) {
+            const b = document.createElement("button");
+            b.textContent = "×";
+            b.onclick = () => store.call("media.remove", { id: r.id });
+            li.append(b);
+          }
+          return li;
+        }));
+        ul.classList.remove("flash"); void ul.offsetWidth; ul.classList.add("flash");
+        document.getElementById(countId).textContent = `${rows.length} rows · sub ${sub}`;
+      };
+      const stop = store.listen(sub, render);
+      render(); // cached rows, synchronously
+      log(`subscribe ${op} → sub ${sub}, ${store.get(sub).length} cached rows`);
+      return () => { stop(); store.unsubscribe(sub); };
+    }
+
+    let closeMovies = view("media.my_movies", "movies", "movies-n", false);
+    view("media.mine", "all", "all-n", true);
+
+    document.getElementById("toggle").onclick = (e) => {
+      if (closeMovies) {
+        closeMovies(); closeMovies = null;
+        document.getElementById("movies").replaceChildren();
+        document.getElementById("movies-n").textContent = "hidden";
+        e.target.textContent = "Show “My movies”";
+      } else {
+        closeMovies = view("media.my_movies", "movies", "movies-n", false);
+        e.target.textContent = "Hide “My movies”";
+      }
+    };
+    document.getElementById("refetch").onclick = () => store.refetch();
+    document.getElementById("local").onclick = () =>
+      log(`query_local → ${JSON.stringify(store.queryLocal("media.movies", {}))}`);
+
+    document.getElementById("add").onsubmit = async (e) => {
+      e.preventDefault();
+      const form = new FormData(e.target);
+      const args = { id: crypto.randomUUID(), title: form.get("title"), kind: Number(form.get("kind")) };
+      e.target.reset();
+      try { await store.call("media.add", args); log(`added ${args.title}`); }
+      catch (err) { log(`add failed: ${err.message}`); }
+    };
+  </script>
+</body>
+</html>

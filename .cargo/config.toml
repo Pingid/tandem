@@ -1,0 +1,5 @@
+# sqlite-wasm-rs compiles SQLite's C source; Apple clang has no wasm backend,
+# so wasm32 builds use zig via a wrapper that translates the target triple.
+[env]
+CC_wasm32_unknown_unknown = { value = "tools/zig-wasm-cc", relative = true }
+AR_wasm32_unknown_unknown = { value = "tools/zig-wasm-ar", relative = true }

@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# cc-rs passes clang's `--target=wasm32-unknown-unknown`; zig spells it
+# `wasm32-freestanding`. Lets sqlite-wasm-rs build without a Homebrew LLVM.
+args=()
+for a in "$@"; do
+  case "$a" in
+    --target=wasm32-unknown-unknown) args+=(-target wasm32-freestanding) ;;
+    *) args+=("$a") ;;
+  esac
+done
+# zig enables UBSan in debug builds; wasm has no sanitizer runtime to link.
+exec zig cc -fno-sanitize=undefined "${args[@]}"
