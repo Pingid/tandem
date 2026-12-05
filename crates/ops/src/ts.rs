@@ -127,20 +127,25 @@ mod imp {
         }
 
         /// A table with a query op (`engine.queries`).
-        pub fn table_query(&mut self, table: &Table, scope: &str) {
+        pub fn table_query(&mut self, table: &Table, scope: Option<&str>) {
             let t = self.table(table, scope);
             assert!(!t.query, "table {:?} queryable twice", table.name);
             t.query = true;
         }
 
+        /// An on-demand table (`engine.on_demand`): `get` by key.
+        pub fn table_get(&mut self, table: &Table) {
+            self.table(table, None).get = true;
+        }
+
         /// A table with a write op (`engine.writes`).
-        pub fn table_write(&mut self, table: &Table, scope: &str) {
+        pub fn table_write(&mut self, table: &Table, scope: Option<&str>) {
             let t = self.table(table, scope);
             assert!(!t.write, "table {:?} writable twice", table.name);
             t.write = true;
         }
 
-        fn table(&mut self, table: &Table, scope: &str) -> &mut TableTs {
+        fn table(&mut self, table: &Table, scope: Option<&str>) -> &mut TableTs {
             let field = |c: &tandem_schema::Column, optional: bool| {
                 format!(
                     "{:?}{}: {}",
@@ -155,7 +160,12 @@ mod imp {
             let insert: Vec<String> = table
                 .columns
                 .iter()
-                .map(|c| field(c, c.nullable || c.default.is_some() || c.name == scope))
+                .map(|c| {
+                    field(
+                        c,
+                        c.nullable || c.default.is_some() || Some(c.name.as_str()) == scope,
+                    )
+                })
                 .collect();
             let row = format!("{{ {} }}", row.join("; "));
             // Json columns' types refer to `JsonValue`: make sure it's declared.
@@ -180,6 +190,7 @@ mod imp {
                     },
                     query: false,
                     write: false,
+                    get: false,
                 })
         }
 
@@ -213,8 +224,8 @@ mod imp {
                 .iter()
                 .map(|(name, t)| {
                     format!(
-                        "    {name:?}: {{\n      row: {};\n      insert: {};\n      key: {};\n      query: {};\n      write: {};\n    }};",
-                        t.row, t.insert, t.key, t.query, t.write
+                        "    {name:?}: {{\n      row: {};\n      insert: {};\n      key: {};\n      query: {};\n      write: {};\n      get: {};\n    }};",
+                        t.row, t.insert, t.key, t.query, t.write, t.get
                     )
                 })
                 .collect();
@@ -243,6 +254,8 @@ mod imp {
         key: String,
         query: bool,
         write: bool,
+        /// On demand: `db.<table>.get(key)`.
+        get: bool,
     }
 
     /// A column's TS type: from its marker when the schema recorded one, else

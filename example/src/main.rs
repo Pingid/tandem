@@ -52,4 +52,11 @@ fn seed(db: &Connection) {
         )
         .unwrap();
     }
+    db.execute_batch(
+        "INSERT INTO docs VALUES
+           ('welcome', 'alice', 'Welcome', 'Open me in two tabs, or as bob too.', 1),
+           ('bob-notes', 'bob', 'Bob''s notes', 'Only bob can open this.', 0),
+           ('team-plan', 'bob', 'Team plan', 'Shared by bob.', 1);",
+    )
+    .unwrap();
 }

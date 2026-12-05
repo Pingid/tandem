@@ -68,16 +68,35 @@ const VER: &str = "(SELECT v FROM _sync_meta WHERE k = 'ver')";
 /// Triggers stay out of the way while a sync writes the merged result.
 const NOT_APPLYING: &str = "NOT EXISTS (SELECT 1 FROM _sync_meta WHERE k = 'applying')";
 
+/// What on-demand tables' rows a client wants: every key a live `get` holds
+/// (`refs`), whether it has been fetched whole yet, and when the last handle
+/// let go (it's evicted a while after). Client side only.
+const INTEREST: &str = "
+CREATE TABLE IF NOT EXISTS _sync_interest (
+  tbl      TEXT    NOT NULL,
+  pk       TEXT    NOT NULL,
+  refs     INTEGER NOT NULL DEFAULT 0,
+  fetched  INTEGER NOT NULL DEFAULT 0,
+  released INTEGER,
+  PRIMARY KEY (tbl, pk)
+) WITHOUT ROWID;
+";
+
 /// The tables and triggers for one synced table, and stamps for rows that
-/// predate them. Idempotent.
-pub fn install(db: &Connection, t: &Table, scope: &str) -> Result<()> {
+/// predate them. Idempotent. `scope`: the scope column; `None` for an
+/// on-demand table, whose rows all sit in the scope `''`.
+pub fn install(db: &Connection, t: &Table, scope: Option<&str>) -> Result<()> {
     drop_old_engine(db)?;
     db.execute_batch(SCHEMA)?;
-    anyhow::ensure!(
-        t.col(scope).is_some(),
-        "sync: {:?} has no scope column {scope:?}",
-        t.name
-    );
+    if let Some(scope) = scope {
+        anyhow::ensure!(
+            t.col(scope).is_some(),
+            "sync: {:?} has no scope column {scope:?}",
+            t.name
+        );
+    } else {
+        db.execute_batch(INTEREST)?;
+    }
     anyhow::ensure!(!t.pk.0.is_empty(), "sync: {:?} needs a primary key", t.name);
     db.execute_batch(&triggers(t, scope))?;
     backfill(db, t, scope)
@@ -114,11 +133,19 @@ fn drop_old_engine(db: &Connection) -> Result<()> {
 }
 
 /// The columns that sync as cells: all but the key and the scope.
-pub fn cells<'t>(t: &'t Table, scope: &str) -> impl Iterator<Item = &'t str> {
+pub fn cells<'t>(t: &'t Table, scope: Option<&str>) -> impl Iterator<Item = &'t str> {
     t.columns
         .iter()
         .map(|c| c.name.as_str())
-        .filter(move |c| *c != scope && !t.pk.0.iter().any(|k| k == c))
+        .filter(move |c| Some(*c) != scope && !t.pk.0.iter().any(|k| k == c))
+}
+
+/// A row's clock scope, in SQL: its scope column, or `''` (on-demand).
+fn scope_sql(scope: Option<&str>, prefix: &str) -> String {
+    match scope {
+        Some(col) => format!("{prefix}{}", quote(col)),
+        None => "''".into(),
+    }
 }
 
 /// `json_array(<p>"a", <p>"b")`: a row's key as one text value, the same text
@@ -136,7 +163,7 @@ fn lit(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-fn triggers(t: &Table, scope: &str) -> String {
+fn triggers(t: &Table, scope: Option<&str>) -> String {
     let name = &t.name;
     let table = quote(name);
     let tbl = lit(name);
@@ -144,8 +171,8 @@ fn triggers(t: &Table, scope: &str) -> String {
     let stamp = |row: &str, col: &str, when: &str| {
         format!(
             "INSERT OR REPLACE INTO _sync_clock (tbl, scope, pk, col, hlc, site, via, ver)
-             SELECT {tbl}, {row}.{}, {}, {}, {HLC}, {SITE}, NULL, {VER}{when};",
-            quote(scope),
+             SELECT {tbl}, {}, {}, {}, {HLC}, {SITE}, NULL, {VER}{when};",
+            scope_sql(scope, &format!("{row}.")),
             pk_json(t, &format!("{row}.")),
             lit(col)
         )
@@ -174,7 +201,7 @@ fn triggers(t: &Table, scope: &str) -> String {
         t.pk.0
             .iter()
             .map(String::as_str)
-            .chain([scope])
+            .chain(scope)
             .map(|c| format!("NEW.{0} IS NOT OLD.{0}", quote(c)))
             .collect::<Vec<_>>()
             .join(" OR ");
@@ -208,7 +235,7 @@ fn triggers(t: &Table, scope: &str) -> String {
 
 /// Stamp rows written before the triggers existed (or while they were off),
 /// as local writes. Rows that already have a stamp are left alone.
-fn backfill(db: &Connection, t: &Table, scope: &str) -> Result<()> {
+fn backfill(db: &Connection, t: &Table, scope: Option<&str>) -> Result<()> {
     let missing: i64 = db.query_row(
         &format!(
             "SELECT count(*) FROM {} WHERE NOT EXISTS (SELECT 1 FROM _sync_clock
@@ -228,7 +255,7 @@ fn backfill(db: &Connection, t: &Table, scope: &str) -> Result<()> {
             &format!(
                 "INSERT OR IGNORE INTO _sync_clock (tbl, scope, pk, col, hlc, site, via, ver)
                  SELECT ?1, {}, {}, ?2, {HLC}, {SITE}, NULL, {VER} FROM {}",
-                quote(scope),
+                scope_sql(scope, ""),
                 pk_json(t, ""),
                 quote(&t.name)
             ),

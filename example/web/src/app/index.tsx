@@ -1,4 +1,5 @@
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { useLive } from "../../tandem/solid.ts";
 import {
   currentUser,
   log,
@@ -74,6 +75,8 @@ export const App = (props: { user: string }) => {
       </div>
 
       <QueryPanel />
+
+      <DocsPanel />
 
       <EventLog />
     </main>
@@ -218,6 +221,55 @@ const QueryRows = (props: { q: TableQuery<MediaRow, "id" | "title" | "kind"> }) 
         )}
       </For>
     </ul>
+  );
+};
+
+/**
+ * `docs` is synced on demand: this client holds only the docs it opens.
+ * Each open doc is a live `get`, kept current (pushed when someone else
+ * edits it) and evicted a minute after it's closed.
+ */
+const DocsPanel = () => {
+  const [open, setOpen] = createSignal("welcome");
+  return (
+    <Panel title="Docs (on demand)" note="only opened docs are synced here">
+      <div class="mb-2 flex flex-wrap gap-2">
+        <For each={["welcome", "team-plan", "bob-notes"]}>
+          {(id) => (
+            <Button onClick={() => setOpen(id)}>
+              {open() === id ? "● " : ""}
+              {id}
+            </Button>
+          )}
+        </For>
+      </div>
+      <For each={[open()]}>{(id) => <DocView id={id} />}</For>
+    </Panel>
+  );
+};
+
+const DocView = (props: { id: string }) => {
+  const db = useDb();
+  say(`get docs ${props.id}`);
+  const doc = useLive(() => db.docs.get({ id: props.id }));
+  onCleanup(() => say(`close docs ${props.id}`));
+  const rename = (title: string) =>
+    db.docs.update({ id: props.id }, { title }).catch((e) => say(`docs: ${e.message}`));
+  return (
+    <Show when={doc()[0]} fallback={<p class="text-zinc-400">not here: no such doc, or not yours to read</p>}>
+      {(d) => (
+        <div class="flex flex-col gap-1">
+          <input
+            value={d().title}
+            onChange={(e) => void rename(e.currentTarget.value)}
+            class="rounded-md border border-zinc-300 bg-transparent px-3 py-1.5 font-medium dark:border-zinc-700"
+          />
+          <p class="text-zinc-500">
+            {d().body} <span class="text-zinc-400">({d().owner}{d().shared ? ", shared" : ""})</span>
+          </p>
+        </div>
+      )}
+    </Show>
   );
 };
 

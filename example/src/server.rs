@@ -6,7 +6,7 @@
 //! GET  /*           the repo root, so the plain-JS demo needs no bundler:
 //!                   http://localhost:3001/example/web/wasm/?user=alice
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,7 +18,7 @@ use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::routing::{get, post};
-use tandem::op::SyncEngine;
+use tandem::op::{Op, Sync, SyncEngine};
 use tandem::rusqlite::Connection;
 use tandem::wire::{ClientMsg, ServerMsg};
 use tandem::{Ctx, Router};
@@ -29,12 +29,19 @@ struct App {
     ops: Router,
     engine: SyncEngine,
     db: Mutex<Connection>,
-    /// Open WebSockets: id -> (user, outbox).
-    sockets: Mutex<HashMap<u64, (String, mpsc::UnboundedSender<String>)>>,
+    /// Open WebSockets, by id.
+    sockets: Mutex<HashMap<u64, Socket>>,
     next_socket: AtomicU64,
 }
 
 type Shared = Arc<App>;
+
+struct Socket {
+    user: String,
+    out: mpsc::UnboundedSender<String>,
+    /// The on-demand rows its client watches, from its latest sync.
+    interest: HashSet<(String, String)>,
+}
 
 /// Deletes older than this are forgotten (clients further behind resync).
 const TOMBSTONE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -91,20 +98,30 @@ impl App {
         // Fake network latency, so the cached-then-fresh render is visible.
         tokio::time::sleep(Duration::from_millis(400)).await;
 
-        let (reply, changed) = {
+        // A sync names the on-demand rows its client watches: remember them.
+        if msg.op == Sync::NAME
+            && let Some(id) = from
+            && let Some(s) = self.sockets.lock().unwrap().get_mut(&id)
+        {
+            s.interest = Sync::interest_of(&msg.args).into_iter().collect();
+        }
+
+        let (reply, scopes, rows) = {
             let db = self.db.lock().unwrap();
             let before = SyncEngine::version(&db).unwrap_or(0);
             let reply = self.ops.dispatch(&cx, &db, msg);
             (
                 reply,
                 SyncEngine::changed_scopes(&db, before).unwrap_or_default(),
+                SyncEngine::changed_rows(&db, before).unwrap_or_default(),
             )
         };
-        // Media is scoped by user id, so a scope is a user.
+        // Media is scoped by user id, so a scope is a user; docs go by interest.
         let push = serde_json::to_string(&ServerMsg::Changed).expect("serializes");
-        for (id, (user, out)) in self.sockets.lock().unwrap().iter() {
-            if Some(*id) != from && changed.contains(user) {
-                let _ = out.send(push.clone());
+        for (id, s) in self.sockets.lock().unwrap().iter() {
+            let concerned = scopes.contains(&s.user) || rows.iter().any(|r| s.interest.contains(r));
+            if Some(*id) != from && concerned {
+                let _ = s.out.send(push.clone());
             }
         }
         reply
@@ -134,10 +151,14 @@ async fn ws(
 async fn session(app: Shared, user: String, mut socket: WebSocket) {
     let id = app.next_socket.fetch_add(1, Ordering::Relaxed);
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    app.sockets
-        .lock()
-        .unwrap()
-        .insert(id, (user.clone(), tx.clone()));
+    app.sockets.lock().unwrap().insert(
+        id,
+        Socket {
+            user: user.clone(),
+            out: tx.clone(),
+            interest: HashSet::new(),
+        },
+    );
     loop {
         tokio::select! {
             Some(out) = rx.recv() => {

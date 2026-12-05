@@ -3,19 +3,19 @@
 //! with the greatest `(hlc, site)`, so replicas that have seen the same
 //! changes hold the same rows, in whatever order the changes arrived.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use crate::sql::{RawRow, delete_keys};
-use crate::table_write::{by_key, insert, update_row};
+use crate::sql::{Filter, Plan, RawRow, delete_keys};
+use crate::table_write::{by_key, insert, key_filter, update_row};
 use crate::{Ctx, Result};
 
 use super::clock::{self, COUNTER_BITS, MAX_DRIFT_MS, ROW};
-use super::engine::SyncedTable;
+use super::engine::{Interest, Keys, SyncedTable};
 
 /// One cell's latest value and who wrote it. For `col: "__row"`, `value` is
 /// whether the row exists.
@@ -58,17 +58,19 @@ pub struct Scoped {
 }
 
 /// Every cell in `tables`' scopes changed after `since`, except ones that
-/// came from `skip_via` (they'd only echo back).
+/// came from `skip_via` (they'd only echo back). `on_demand`: include those
+/// tables too (a client's push); a server's pull sends them by interest.
 pub fn collect(
     db: &Connection,
     tables: &[Scoped],
     since: i64,
     skip_via: Option<&str>,
+    on_demand: bool,
 ) -> Result<ChangeSet> {
     let site = clock::site(db)?;
     let until: i64 = clock::get(db, "ver")?.unwrap_or(0);
     let mut changes = vec![];
-    for s in tables {
+    for s in tables.iter().filter(|s| on_demand || !s.table.on_demand()) {
         let t = &s.table.table;
         let mut stmt = db.prepare(
             "SELECT pk, col, hlc, site FROM _sync_clock
@@ -92,9 +94,7 @@ pub fn collect(
                 Some(r) => r.clone(),
                 None => {
                     // Same key in another scope is not this scope's row.
-                    let r = by_key(db, t, &pk)?.filter(|r| {
-                        r.get(s.table.scope_col).and_then(Json::as_str) == Some(&s.scope)
-                    });
+                    let r = by_key(db, t, &pk)?.filter(|r| in_scope(s, r));
                     rows.insert(pk_text.clone(), r.clone());
                     r
                 }
@@ -199,7 +199,9 @@ pub fn apply(
             };
             let mut row = current.clone().unwrap_or_else(|| {
                 let mut r = RawRow::new();
-                r.insert(scope_col.into(), s.scope.clone().into());
+                if let Some(col) = scope_col {
+                    r.insert(col.into(), s.scope.clone().into());
+                }
                 for (col, v) in t.pk.0.iter().zip(pk) {
                     r.insert(col.clone(), v.clone());
                 }
@@ -212,24 +214,31 @@ pub fn apply(
                 .collect();
             row.extend(set_cols.clone());
 
+            let refuse = |merged: &mut Merged| {
+                let cols = changes.iter().map(|c| c.col.clone()).collect();
+                merged.rejected.push((t.name.clone(), pk.clone(), cols));
+            };
+            // On-demand rows: writable before and after (checked once written,
+            // inside a savepoint, so a refused write is undone).
+            let mut after: Option<Filter> = None;
             if let Some(cx) = check {
-                let theirs = current
-                    .as_ref()
-                    .is_some_and(|r| r.get(scope_col).and_then(Json::as_str) != Some(&s.scope));
-                let refused = if theirs {
-                    Some(anyhow!("not in your scope"))
-                } else if alive {
-                    (s.table.validate)(cx, &row).err()
+                let refused = if current.as_ref().is_some_and(|r| !in_scope(s, r)) {
+                    true
+                } else if let Some(writable) = s.table.writable {
+                    let w = writable(cx)?;
+                    let was_ok = current.is_none() || matches(db, t, pk, &w)?;
+                    after = alive.then_some(w);
+                    !was_ok
                 } else {
-                    None
+                    false
                 };
-                if refused.is_some() {
-                    let cols = changes.iter().map(|c| c.col.clone()).collect();
-                    merged.rejected.push((t.name.clone(), pk.clone(), cols));
+                if refused || (alive && (s.table.validate)(cx, &row).is_err()) {
+                    refuse(&mut merged);
                     continue;
                 }
             }
 
+            db.execute_batch("SAVEPOINT merge_row")?;
             match (alive, current.is_some()) {
                 (true, true) if !set_cols.is_empty() => update_row(db, t, pk, &set_cols)?,
                 (true, false) => insert(db, t, &row).map_err(|e| {
@@ -242,6 +251,14 @@ pub fn apply(
                 (false, true) => delete_keys(db, t, std::slice::from_ref(pk))?,
                 _ => {}
             }
+            if let Some(w) = &after
+                && !matches(db, t, pk, w)?
+            {
+                db.execute_batch("ROLLBACK TO merge_row; RELEASE merge_row")?;
+                refuse(&mut merged);
+                continue;
+            }
+            db.execute_batch("RELEASE merge_row")?;
             for c in &winners {
                 db.execute(
                     "INSERT OR REPLACE INTO _sync_clock (tbl, scope, pk, col, hlc, site, via, ver)
@@ -277,14 +294,15 @@ pub fn prune(
         .collect();
     let mut touched = vec![];
     clock::quietly(db, || {
-        for s in tables {
+        for s in tables.iter().filter(|s| !s.table.on_demand()) {
             let t = &s.table.table;
+            let scope_col = s.table.scope_col.expect("scoped table");
             let local: Vec<String> = db
                 .prepare(&format!(
                     "SELECT {} FROM {} WHERE {} = ?",
                     clock::pk_json(t, ""),
                     crate::sql::quote(&t.name),
-                    crate::sql::quote(s.table.scope_col)
+                    crate::sql::quote(scope_col)
                 ))?
                 .query_map([&s.scope], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
@@ -319,25 +337,37 @@ pub fn prune(
 
 /// Re-stamp the server's side of refused rows as fresh local writes, so the
 /// next pull carries them back and the client converges on them, instead of
-/// pushing the refused change forever.
+/// pushing the refused change forever. Refused rows the client may not see
+/// (or that aren't there) come back in the returned `gone` instead: for an
+/// on-demand row a tombstone would reach every client.
 pub fn restamp(
     db: &Connection,
     tables: &[Scoped],
     rejected: &[(String, Vec<Json>, Vec<String>)],
-) -> Result<()> {
+    cx: &Ctx,
+) -> Result<BTreeMap<String, Keys>> {
+    let mut gone: BTreeMap<String, Keys> = BTreeMap::new();
     if rejected.is_empty() {
-        return Ok(());
+        return Ok(gone);
     }
     let (hlc, ver) = clock::tick(db)?;
     let site = clock::site(db)?;
     for (table, pk, cols) in rejected {
         let s = scoped(tables, table)?;
-        let current = by_key(db, &s.table.table, pk)?
-            .filter(|r| r.get(s.table.scope_col).and_then(Json::as_str) == Some(&s.scope));
-        // Not ours (or not there): the client should drop it. Ours: re-send what we hold.
-        let cols: Vec<&str> = match &current {
-            None => vec![ROW],
-            Some(_) => cols.iter().map(String::as_str).chain([ROW]).collect(),
+        let t = &s.table.table;
+        let visible = match s.table.readable {
+            Some(readable) => matches(db, t, pk, &readable(cx)?)?,
+            None => by_key(db, t, pk)?.is_some_and(|r| in_scope(s, &r)),
+        };
+        let cols: Vec<&str> = match (visible, s.table.on_demand()) {
+            // Ours: re-send what we hold.
+            (true, _) => cols.iter().map(String::as_str).chain([ROW]).collect(),
+            (false, true) => {
+                gone.entry(table.clone()).or_default().push(pk.clone());
+                continue;
+            }
+            // Another scope's, or not there: in this scope, it's deleted.
+            (false, false) => vec![ROW],
         };
         for col in cols {
             db.execute(
@@ -355,7 +385,108 @@ pub fn restamp(
             )?;
         }
     }
-    Ok(())
+    Ok(gone)
+}
+
+/// What a sync sends for on-demand tables.
+#[derive(Default)]
+pub struct Wanted {
+    pub changes: Vec<Change>,
+    pub fetched: BTreeMap<String, Keys>,
+    pub gone: BTreeMap<String, Keys>,
+}
+
+/// Server: the cells of the rows a client asked for. `fetch` keys whole (its
+/// own cells too: it may have none of them); `watch` keys only past `since`,
+/// minus `skip_via`'s. A row `cx` may not read, or that isn't there at all,
+/// is `gone`.
+pub fn collect_interest(
+    db: &Connection,
+    tables: &[Scoped],
+    interest: &BTreeMap<String, Interest>,
+    since: i64,
+    until: i64,
+    skip_via: Option<&str>,
+    cx: &Ctx,
+) -> Result<Wanted> {
+    let mut out = Wanted::default();
+    for (table, i) in interest {
+        let s = scoped(tables, table)?;
+        anyhow::ensure!(s.table.on_demand(), "sync: {table:?} isn't on demand");
+        let t = &s.table.table;
+        let readable = (s.table.readable.expect("on-demand table"))(cx)?;
+        let keys = i
+            .fetch
+            .iter()
+            .map(|k| (k, true))
+            .chain(i.watch.iter().map(|k| (k, false)));
+        for (pk, fetch) in keys {
+            anyhow::ensure!(
+                pk.len() == t.pk.0.len(),
+                "sync: bad key {} for {table:?}",
+                Json::from(pk.clone())
+            );
+            if fetch {
+                out.fetched
+                    .entry(table.clone())
+                    .or_default()
+                    .push(pk.clone());
+            }
+            let row = by_key(db, t, pk)?;
+            if row.is_some() && !matches(db, t, pk, &readable)? {
+                out.gone.entry(table.clone()).or_default().push(pk.clone());
+                continue;
+            }
+            let pk_text = Json::from(pk.clone()).to_string();
+            let (from, via) = if fetch { (0, None) } else { (since, skip_via) };
+            let mut stmt = db.prepare(
+                "SELECT col, hlc, site FROM _sync_clock
+                 WHERE tbl = ?1 AND scope = '' AND pk = ?2 AND ver > ?3 AND ver <= ?4
+                   AND (via IS NULL OR via IS NOT ?5)",
+            )?;
+            let cells = stmt
+                .query_map(params![table, pk_text, from, until, via], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<(String, i64, String)>>>()?;
+            if fetch && cells.is_empty() && row.is_none() {
+                // Nothing here, nor ever was (or long forgotten).
+                out.gone.entry(table.clone()).or_default().push(pk.clone());
+                continue;
+            }
+            for (col, hlc, site) in cells {
+                let value = match (&row, col.as_str()) {
+                    (row, ROW) => Json::Bool(row.is_some()),
+                    (Some(row), col) => row.get(col).cloned().unwrap_or(Json::Null),
+                    (None, _) => continue,
+                };
+                out.changes.push(Change {
+                    table: table.clone(),
+                    pk: pk.clone(),
+                    col,
+                    value,
+                    hlc,
+                    site,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A row is in its scope (always, for on-demand tables: they have none).
+fn in_scope(s: &Scoped, row: &RawRow) -> bool {
+    match s.table.scope_col {
+        Some(col) => row.get(col).and_then(Json::as_str) == Some(&s.scope),
+        None => true,
+    }
+}
+
+/// Whether the row at `pk` exists and matches `f`.
+fn matches(db: &Connection, t: &tandem_schema::Table, pk: &[Json], f: &Filter) -> Result<bool> {
+    Ok(!Plan::all(t.clone(), key_filter(t, pk).and(f.clone()))
+        .run(db)?
+        .is_empty())
 }
 
 fn scoped<'a>(tables: &'a [Scoped], name: &str) -> Result<&'a Scoped> {

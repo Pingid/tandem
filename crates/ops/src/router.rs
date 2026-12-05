@@ -34,6 +34,10 @@ pub(crate) enum Kind {
     /// A write to the client's cache from untrusted args (a table write);
     /// the table it writes. `dispatch` refuses it; the client runs it in place.
     LocalWrite(String),
+    /// One on-demand row from the client's cache (`"<table>.get"`): the table,
+    /// and args -> its plan and key. Watching it tells sync to fetch the row
+    /// and keep it current; `dispatch` refuses it.
+    Interest(String, Interest),
     Custom {
         prepare: Option<Prepare>,
         apply: Option<Apply>,
@@ -58,6 +62,9 @@ pub(crate) type Locate = fn(&Ctx, Json) -> Result<(Table, Filter)>;
 
 /// Args -> the plan a local op reads with, for watching it.
 pub(crate) type Compile = fn(&Ctx, Json) -> Result<Plan>;
+
+/// Args -> the plan for one on-demand row, and its key.
+pub(crate) type Interest = fn(&Ctx, Json) -> Result<(Plan, Vec<Json>)>;
 
 /// Client side: fill in args from the local db before sending (a cursor, say).
 pub(crate) type Prepare = Box<dyn Fn(&Ctx, &Connection, Json) -> Result<Json> + Send + Sync>;
@@ -132,7 +139,10 @@ impl Router {
     pub fn dispatch(&self, cx: &Ctx, db: &Connection, msg: ClientMsg) -> ServerMsg {
         let id = msg.id;
         if let Ok((_, e)) = self.entry(&msg.op)
-            && matches!(e.kind, Kind::Local(_) | Kind::LocalWrite(_))
+            && matches!(
+                e.kind,
+                Kind::Local(_) | Kind::LocalWrite(_) | Kind::Interest(..)
+            )
         {
             return ServerMsg::Error {
                 id,

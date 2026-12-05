@@ -42,6 +42,7 @@ use crate::{Ctx, Result};
 
 pub(crate) mod changes;
 pub(crate) mod clock;
+pub(crate) mod interest;
 
 mod engine;
 pub use engine::*;
@@ -53,6 +54,34 @@ pub use query::query_op;
 
 mod write;
 pub use write::write_op;
+
+/// A table synced on demand: each client holds only the rows it asks for
+/// (`db.<table>.get(key)`), not a whole scope. For rows fetched one at a time
+/// and shared between users, so permissions are per row.
+///
+/// ```ignore
+/// impl OnDemandTable for Doc {
+///     fn readable(cx: &Ctx) -> Result<Filter> {
+///         let User(me) = cx.require()?;
+///         Ok(Filter::new("owner = ? OR shared = 1", [me.clone()]))
+///     }
+/// }
+/// Router::new().bundle(engine.on_demand::<Doc>())
+/// ```
+pub trait OnDemandTable: TableDef + 'static {
+    /// The rows `cx` may read: asked-for rows outside it are `gone` to the client.
+    fn readable(cx: &Ctx) -> Result<crate::Filter>;
+
+    /// The rows `cx` may write, before and after a write. Default: readable.
+    fn writable(cx: &Ctx) -> Result<crate::Filter> {
+        Self::readable(cx)
+    }
+
+    /// As [`SyncTable::validate`]: a row as a write would leave it.
+    fn validate(_cx: &Ctx, _row: &RawRow) -> Result<()> {
+        Ok(())
+    }
+}
 
 /// A table the engine syncs. Implemented by the app, once per table.
 pub trait SyncTable: TableDef + 'static {

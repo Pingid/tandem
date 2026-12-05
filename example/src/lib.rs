@@ -4,10 +4,11 @@
 use serde::{Deserialize, Serialize};
 
 use tandem::op::{
-    Collection, Mutation, Op, Query, SyncEngine, SyncTable, collection, mutation, query,
+    Collection, Mutation, OnDemandTable, Op, Query, SyncEngine, SyncTable, collection, mutation,
+    query,
 };
 use tandem::rusqlite::{Connection, Transaction, params};
-use tandem::schema::{Integer, Sql, Table, TableDef, Text};
+use tandem::schema::{Bool, Integer, Sql, Table, TableDef, Text};
 use tandem::{Ctx, Filter, Result, Router};
 
 #[cfg(not(target_family = "wasm"))]
@@ -36,12 +37,41 @@ pub fn ops_with(engine: &SyncEngine) -> Router {
         // `media.write`: insert/upsert/update/delete on the client's own
         // SQLite; synced to the server in the background.
         .bundle(engine.writes::<Media>())
+        // `docs`: shared documents, synced on demand: a client holds only
+        // the ones it opens (`db.docs.get({ id })`), checked per row.
+        .bundle(engine.on_demand::<Doc>())
+        .bundle(engine.writes::<Doc>())
 }
 
 /// The app's own tables, on both sides. The server then runs `ops().install(db)`.
 pub fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch(&Sql::create_table(&Media::table_def()))?;
+    db.execute_batch(&Sql::create_table(&Doc::table_def()))?;
     Ok(())
+}
+
+/// A shared document: its owner, and anyone if `shared`, may read and edit it.
+pub struct Doc;
+
+impl TableDef for Doc {
+    fn table_def() -> Table {
+        let mut t = Table::new("docs")
+            .column::<Text>("id")
+            .column::<Text>("owner")
+            .column::<Text>("title")
+            .column::<Text>("body")
+            .column::<Bool>("shared")
+            .primary_key("id");
+        t.columns[4].default = Some("0".into());
+        t
+    }
+}
+
+impl OnDemandTable for Doc {
+    fn readable(cx: &Ctx) -> Result<Filter> {
+        let User(me) = cx.require()?;
+        Ok(Filter::new("owner = ? OR shared = 1", [me.clone()]))
+    }
 }
 
 /// Who is asking: set by the server from auth, by the client from `open`.

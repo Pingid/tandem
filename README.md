@@ -149,6 +149,35 @@ Operators: `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `notIn`, `like`, `isNull`
 combined with `AND` / `OR` / `NOT`. The server refuses these ops: the query is
 compiled (columns checked, values bound) and run only against the client's cache.
 
+### Sync on demand
+
+For rows clients fetch one at a time (shared documents, say) rather than a whole
+scope: a client holds only the rows it asks for, kept current while it watches them,
+with permissions checked per row.
+
+```rust
+impl OnDemandTable for Doc {
+    fn readable(cx: &Ctx) -> Result<Filter> {       // which rows `cx` may read
+        let User(me) = cx.require()?;
+        Ok(Filter::new("owner = ? OR shared = 1", [me.clone()]))
+    }
+    // fn writable(cx) -> Result<Filter>: before and after a write (default: readable)
+}
+Router::new().bundle(engine.on_demand::<Doc>()).bundle(engine.writes::<Doc>())
+```
+
+```ts
+const doc = db.docs.get({ id });        // Live: the cached row at once, the server's after a sync
+await db.docs.update({ id }, { title }); // local first, as with synced tables
+doc.close();                             // evicted a minute later (unless unsynced)
+```
+
+Each sync carries the client's interest: ids it hasn't got yet (`fetch`, sent whole)
+and ids it holds (`watch`, changes since its cursor). Rows it may not read come back
+as `gone`. To push changes to the right sockets, a server remembers each one's
+`Sync::interest_of(args)` and checks it against `SyncEngine::changed_rows(db, before)`.
+Queries over an on-demand table see only the rows the client holds.
+
 ### Write to a synced table
 
 Any write to the client's SQLite syncs. From JS, typed writes come with:

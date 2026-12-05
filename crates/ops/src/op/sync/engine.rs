@@ -14,19 +14,38 @@
 //! - The server keeps no per-client state; the client keeps its cursors in
 //!   `_sync_meta`.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tandem_schema::Table;
 
+use serde_json::Value as Json;
+
 use crate::op::{Custom, Op, Query, query};
+use crate::router::{Interest as InterestKind, Kind};
 use crate::rusqlite::Connection;
-use crate::sql::RawRow;
+use crate::sql::{Filter, Plan, RawRow};
+use crate::table_write::key_filter;
 use crate::{Bundle, Ctx, Result, Router};
 
-use super::SyncTable;
 use super::changes::{self, ChangeSet, Scoped};
-use super::clock;
+use super::{OnDemandTable, SyncTable, clock, interest};
+
+/// Keys of an on-demand table, each as its primary key values.
+pub type Keys = Vec<Vec<Json>>;
+
+/// What a client wants of one on-demand table.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Interest {
+    /// Rows new to it: send them whole.
+    #[serde(default)]
+    pub fetch: Keys,
+    /// Rows it holds: send what changed since its cursor.
+    #[serde(default)]
+    pub watch: Keys,
+}
 
 /// The sync op's args. The client fills them in (`prepare`); call it with `{}`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -45,6 +64,28 @@ pub struct Sync {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub push: Option<ChangeSet>,
+    /// On-demand tables: which rows the client wants, by table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub interest: Option<BTreeMap<String, Interest>>,
+}
+
+impl Sync {
+    /// The rows a sync request's `interest` names, as `(table, key)`, key as
+    /// JSON text (what [`SyncEngine::changed_rows`] returns). For a server
+    /// routing `changed` pushes: remember each connection's latest.
+    pub fn interest_of(args: &Json) -> Vec<(String, String)> {
+        let Ok(s) = serde_json::from_value::<Sync>(args.clone()) else {
+            return vec![];
+        };
+        let mut out = vec![];
+        for (table, i) in s.interest.unwrap_or_default() {
+            for pk in i.fetch.into_iter().chain(i.watch) {
+                out.push((table.clone(), Json::from(pk).to_string()));
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -63,6 +104,12 @@ pub struct Synced {
     #[serde(default)]
     pub reset: bool,
     pub pull: ChangeSet,
+    /// On-demand rows the client asked to `fetch`, now sent whole.
+    #[serde(default)]
+    pub fetched: BTreeMap<String, Keys>,
+    /// On-demand rows the client must drop: not there, or not its to read.
+    #[serde(default)]
+    pub gone: BTreeMap<String, Keys>,
 }
 
 impl Op for Sync {
@@ -112,9 +159,24 @@ impl Query for SyncStatus {
 #[derive(Clone)]
 pub(crate) struct SyncedTable {
     pub table: Table,
-    pub scope_col: &'static str,
+    /// The scope column; `None` for an on-demand table (clock scope `''`).
+    pub scope_col: Option<&'static str>,
     pub scope: fn(&Ctx) -> Result<String>,
     pub validate: fn(&Ctx, &RawRow) -> Result<()>,
+    /// On-demand tables: the rows `cx` may read, and write.
+    pub readable: Option<fn(&Ctx) -> Result<Filter>>,
+    pub writable: Option<fn(&Ctx) -> Result<Filter>>,
+}
+
+impl SyncedTable {
+    pub fn on_demand(&self) -> bool {
+        self.scope_col.is_none()
+    }
+}
+
+/// The name of an on-demand table's get op: `"<table>.get"`.
+pub fn get_op(table: &str) -> String {
+    format!("{table}.get")
 }
 
 /// The shared side of sync: one op, any number of tables. Cheap to clone;
@@ -148,12 +210,15 @@ impl SyncEngine {
                 );
                 tables.push(SyncedTable {
                     table,
-                    scope_col: T::SCOPE,
+                    scope_col: Some(T::SCOPE),
                     scope: T::scope,
                     validate: T::validate,
+                    readable: None,
+                    writable: None,
                 });
             }
-            let router = router.on_install(|db| clock::install(db, &T::table_def(), T::SCOPE));
+            let router =
+                router.on_install(|db| clock::install(db, &T::table_def(), Some(T::SCOPE)));
             if router.has(Sync::NAME) {
                 router
             } else {
@@ -162,17 +227,86 @@ impl SyncEngine {
         }
     }
 
-    pub(crate) fn assert_synced<T: SyncTable>(&self, what: &str) {
-        let name = T::table_def().name;
+    /// A bundle that syncs `T` on demand: a client holds only the rows it
+    /// asks for (`"<table>.get"`, `db.<table>.get(key)` in JS), kept current
+    /// while it watches them, and evicted a while after it stops. Reads and
+    /// writes are checked per row against `T::readable` / `T::writable`.
+    pub fn on_demand<T: OnDemandTable>(&self) -> impl Bundle + use<T> {
+        let engine = self.clone();
+        move |mut router: Router| {
+            let table = T::table_def();
+            #[cfg(feature = "ts")]
+            router.ts.table_get(&table);
+            router.mark_synced(&table.name);
+            {
+                let mut tables = engine.tables.lock().unwrap();
+                assert!(
+                    tables.iter().all(|s| s.table.name != table.name),
+                    "table {:?} synced twice",
+                    table.name
+                );
+                tables.push(SyncedTable {
+                    table: table.clone(),
+                    scope_col: None,
+                    scope: |_| Ok(String::new()),
+                    validate: T::validate,
+                    readable: Some(T::readable),
+                    writable: Some(T::writable),
+                });
+            }
+            // `{ <key columns> }` -> that row, from the cache.
+            let get: InterestKind = |_, args| {
+                let t = T::table_def();
+                let pk =
+                    t.pk.0
+                        .iter()
+                        .map(|c| {
+                            args.get(c)
+                                .cloned()
+                                .ok_or_else(|| anyhow::anyhow!("{}.get: no {c:?}", t.name))
+                        })
+                        .collect::<Result<Vec<Json>>>()?;
+                let f = key_filter(&t, &pk);
+                Ok((Plan::all(t, f), pk))
+            };
+            let router = router
+                .on_install(|db| clock::install(db, &T::table_def(), None))
+                .add(
+                    get_op(&table.name),
+                    Kind::Interest(table.name.clone(), get),
+                    move |cx, db, args| {
+                        let (plan, _) = get(cx, args)?;
+                        Ok(serde_json::to_value(plan.run(db)?)?)
+                    },
+                );
+            if router.has(Sync::NAME) {
+                router
+            } else {
+                engine.register(router)
+            }
+        }
+    }
+
+    pub(crate) fn assert_synced(&self, name: &str, what: &str) {
         assert!(
             self.tables
                 .lock()
                 .unwrap()
                 .iter()
                 .any(|s| s.table.name == name),
-            "engine.{what}::<{0}>(): bundle engine.sync::<{0}>() first",
-            std::any::type_name::<T>()
+            "engine.{what}::<{name}>(): bundle engine.sync or engine.on_demand for it first",
         );
+    }
+
+    /// A registered table, by name.
+    pub(crate) fn table(&self, name: &str) -> Result<SyncedTable> {
+        self.tables
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.table.name == name)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("sync: {name:?} isn't synced"))
     }
 
     fn register(&self, router: Router) -> Router {
@@ -216,7 +350,7 @@ impl SyncEngine {
             from
         );
         let merged = changes::apply(db, &tables, &push, Some(cx))?;
-        changes::restamp(db, &tables, &merged.rejected)?;
+        let mut gone = changes::restamp(db, &tables, &merged.rejected, cx)?;
         let site = clock::site(db)?;
         let since = match s.server {
             Some(server) if server == site => s.since.unwrap_or(0),
@@ -232,7 +366,21 @@ impl SyncEngine {
         // list leaves out, and a client that lost rows gets them back. Echoes
         // cost nothing: the merge skips cells it already has.
         let skip_echo = (since > 0).then_some(from.as_str());
-        let pull = changes::collect(db, &tables, since, skip_echo)?;
+        // On-demand tables go by interest (`collect_interest`), not by scope.
+        let mut pull = changes::collect(db, &tables, since, skip_echo, false)?;
+        let wanted = changes::collect_interest(
+            db,
+            &tables,
+            &s.interest.unwrap_or_default(),
+            since,
+            pull.until,
+            skip_echo,
+            cx,
+        )?;
+        pull.changes.extend(wanted.changes);
+        for (table, keys) in wanted.gone {
+            gone.entry(table).or_default().extend(keys);
+        }
         Ok(Synced {
             site,
             acked: push.until,
@@ -240,6 +388,8 @@ impl SyncEngine {
             rejected: merged.rejected.len(),
             reset,
             pull,
+            fetched: wanted.fetched,
+            gone,
         })
     }
 
@@ -264,6 +414,19 @@ impl SyncEngine {
         let mut stmt = db.prepare("SELECT DISTINCT scope FROM _sync_clock WHERE ver > ?")?;
         let scopes = stmt.query_map([since], |r| r.get(0))?;
         Ok(scopes.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// On-demand rows changed after `since` (a [`SyncEngine::version`]), as
+    /// `(table, key)` with the key as JSON text: tell the connections whose
+    /// interest ([`Sync::interest_of`]) includes one.
+    pub fn changed_rows(db: &Connection, since: i64) -> Result<Vec<(String, String)>> {
+        if clock::get::<String>(db, "site")?.is_none() {
+            return Ok(vec![]);
+        }
+        let mut stmt =
+            db.prepare("SELECT DISTINCT tbl, pk FROM _sync_clock WHERE scope = '' AND ver > ?")?;
+        let rows = stmt.query_map([since], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Forget rows deleted more than `max_age_ms` ago: their tombstones and
@@ -316,11 +479,19 @@ impl SyncEngine {
             ),
             None => (0, 0),
         };
+        let interest = interest::wanted(db, &tables)?;
         Ok(Sync {
             site: Some(clock::site(db)?),
-            push: Some(changes::collect(db, &tables, acked, server.as_deref())?),
+            push: Some(changes::collect(
+                db,
+                &tables,
+                acked,
+                server.as_deref(),
+                true,
+            )?),
             server,
             since: Some(since),
+            interest: (!interest.is_empty()).then_some(interest),
         })
     }
 
@@ -352,6 +523,17 @@ impl SyncEngine {
         clock::set(db, "scopes", &key)?;
         clock::set(db, "pulled", pulled)?;
         clock::set(db, "acked", acked)?;
+        // On-demand rows: mark what arrived whole, drop what's gone, and
+        // evict rows nobody has watched for a while (unless unsynced).
+        merged.touched.extend(interest::settle(
+            db,
+            &tables,
+            &out.fetched,
+            &out.gone,
+            acked,
+        )?);
+        merged.touched.sort();
+        merged.touched.dedup();
         Ok(merged.touched)
     }
 }

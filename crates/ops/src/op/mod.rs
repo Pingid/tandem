@@ -15,7 +15,10 @@ mod custom;
 pub use custom::Custom;
 
 pub(crate) mod sync;
-pub use sync::{Change, ChangeSet, Sync, SyncEngine, SyncTable, Synced, query_op, write_op};
+pub use sync::{
+    Change, ChangeSet, Interest, OnDemandTable, Sync, SyncEngine, SyncTable, Synced, get_op,
+    query_op, write_op,
+};
 
 /// Anything callable by name. The args struct *is* the op.
 pub trait Op: Serialize + DeserializeOwned + 'static {

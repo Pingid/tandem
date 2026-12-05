@@ -14,6 +14,7 @@
 
 import { Engine, type Backend, type BackendEvent, type ClientEvent, type ClientLike, type Transport } from "./engine.ts";
 import {
+  getOp,
   queryOp,
   writeOp,
   type Selected,
@@ -33,7 +34,7 @@ export type OpsShape = {
   collections: Record<string, { args: unknown; row: unknown }>;
   calls: Record<string, { args: unknown; output: unknown; mutation: boolean }>;
   /** Synced tables with a query op (`engine.queries`) or a write op (`engine.writes`), by name. */
-  tables: Record<string, { row: unknown; insert: unknown; key: string; query: boolean; write: boolean }>;
+  tables: Record<string, { row: unknown; insert: unknown; key: string; query: boolean; write: boolean; get: boolean }>;
 };
 
 export type CollectionName<O extends OpsShape> = keyof O["collections"] & string;
@@ -113,7 +114,20 @@ export type WriteTable<R, I, K extends keyof R> = {
   delete(where: Where<R>): Promise<number>;
 };
 
-type TableOps<O extends OpsShape, T extends AnyTable<O>> = (O["tables"][T]["query"] extends true
+/** An on-demand table (`engine.on_demand`): the client holds only the rows it asks for. */
+export type GetTable<R, K extends keyof R> = {
+  /**
+   * One row by key, kept current while open: the cached row at once (if
+   * held), the server's after a sync. Empty if there's no such row or it
+   * isn't yours to read. Close it when done: the row is evicted a while after.
+   */
+  get(key: Pick<R, K>): Live<R>;
+};
+
+type TableOps<O extends OpsShape, T extends AnyTable<O>> = (O["tables"][T]["get"] extends true
+  ? GetTable<TableRow<O, T>, TableKey<O, T>>
+  : {}) &
+  (O["tables"][T]["query"] extends true
   ? ReadTable<TableRow<O, T>>
   : {}) &
   (O["tables"][T]["write"] extends true ? WriteTable<TableRow<O, T>, TableInsert<O, T>, TableKey<O, T>> : {});
@@ -221,6 +235,7 @@ export class Store<O extends OpsShape = OpsShape> {
     return {
       query: async (q: unknown = {}) => await this.#backend.queryLocal(queryOp(name), q),
       live: (q: unknown = {}) => this.#live(queryOp(name), q, true),
+      get: (key: unknown) => this.#live(getOp(name), key, true),
       insert: async (rows: unknown) => (await write({ insert: list(rows) })).rows,
       upsert: async (rows: unknown) => (await write({ upsert: list(rows) })).rows,
       update: async (where: unknown, set: unknown) => (await write({ update: { where, set } })).rows,

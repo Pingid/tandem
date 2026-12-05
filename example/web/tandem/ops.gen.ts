@@ -10,6 +10,18 @@ export type Change = { table: string, pk: Array<JsonValue>, col: string, value: 
  * Changes from `site`, up to its version `until`.
  */
 export type ChangeSet = { site: string, until: number, changes: Array<Change>, };
+/**
+ * What a client wants of one on-demand table.
+ */
+export type Interest = { 
+/**
+ * Rows new to it: send them whole.
+ */
+fetch: Array<Array<JsonValue>>, 
+/**
+ * Rows it holds: send what changed since its cursor.
+ */
+watch: Array<Array<JsonValue>>, };
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 /**
  * A full row: what collections cache.
@@ -45,7 +57,11 @@ export type Sync = { site?: string,
 /**
  * The server the client last synced with: `since` and `push` are relative to it.
  */
-server?: string, since?: number, push?: ChangeSet, };
+server?: string, since?: number, push?: ChangeSet, 
+/**
+ * On-demand tables: which rows the client wants, by table.
+ */
+interest?: { [key in string]: Interest }, };
 /**
  * Where this replica's sync stands: `store.status()` in JS. Runs locally.
  */
@@ -71,7 +87,15 @@ rejected: number,
  * The client was behind the server's compaction: `pull` is everything,
  * and the client drops rows it doesn't mention (deleted meanwhile).
  */
-reset: boolean, pull: ChangeSet, };
+reset: boolean, pull: ChangeSet, 
+/**
+ * On-demand rows the client asked to `fetch`, now sent whole.
+ */
+fetched: { [key in string]: Array<Array<JsonValue>> }, 
+/**
+ * On-demand rows the client must drop: not there, or not its to read.
+ */
+gone: { [key in string]: Array<Array<JsonValue>> }, };
 
 export type Ops = {
   collections: {
@@ -86,12 +110,21 @@ export type Ops = {
     "sync.status": { args: SyncStatus; output: Status; mutation: false };
   };
   tables: {
+    "docs": {
+      row: { "id": string; "owner": string; "title": string; "body": string; "shared": boolean };
+      insert: { "id": string; "owner": string; "title": string; "body": string; "shared"?: boolean };
+      key: "id";
+      query: false;
+      write: true;
+      get: true;
+    };
     "media": {
       row: { "id": string; "user_id": string; "kind": number; "title": string };
       insert: { "id": string; "user_id"?: string; "kind": number; "title": string };
       key: "id";
       query: true;
       write: true;
+      get: false;
     };
   };
 };

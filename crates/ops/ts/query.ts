@@ -63,5 +63,8 @@ export type Upsert<R, I, K extends keyof R> = I | (Pick<R, K> & Partial<R>);
 /** What the server says a write did (Rust's `Written`). */
 export type Written<R> = { rows: R[]; removed: unknown[][] };
 
+/** The op behind `db.docs.get(key)`: Rust's `get_op`. */
+export const getOp = (table: string) => `${table}.get`;
+
 /** The op behind `store.insert("people", ...)` and friends: Rust's `write_op`. */
 export const writeOp = (table: string) => `${table}.write`;

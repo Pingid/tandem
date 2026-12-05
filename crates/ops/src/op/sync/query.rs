@@ -17,7 +17,9 @@
 use crate::router::{Compile, Kind};
 use crate::{Bundle, Router, TableQuery};
 
-use super::{SyncEngine, SyncTable};
+use tandem_schema::TableDef;
+
+use super::SyncEngine;
 
 /// The name of `table`'s query op: `"<table>.query"`.
 pub fn query_op(table: &str) -> String {
@@ -28,16 +30,19 @@ impl SyncEngine {
     /// A bundle with `T`'s table query: the op `"<table>.query"`, which takes a
     /// [`TableQuery`] and returns the matching rows. It runs only against the
     /// client's cache (`dispatch` refuses it), so it can't reach rows outside
-    /// the user's scope. Bundle `self.sync::<T>()` first.
-    pub fn queries<T: SyncTable>(&self) -> impl Bundle + use<T> {
+    /// the user's scope (or, for an on-demand table, beyond the rows it holds).
+    /// Bundle `self.sync::<T>()` or `self.on_demand::<T>()` first.
+    pub fn queries<T: TableDef + 'static>(&self) -> impl Bundle + use<T> {
         let engine = self.clone();
         #[cfg_attr(not(feature = "ts"), allow(unused_mut))]
         move |mut router: Router| {
             let table = T::table_def();
-            engine.assert_synced::<T>("queries");
+            engine.assert_synced(&table.name, "queries");
 
             #[cfg(feature = "ts")]
-            router.ts.table_query(&table, T::SCOPE);
+            router
+                .ts
+                .table_query(&table, engine.table(&table.name).expect("synced").scope_col);
 
             let compile: Compile = |_, args| TableQuery::plan(T::table_def(), args);
             router.add(

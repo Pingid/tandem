@@ -59,6 +59,8 @@ struct SubState {
     decode: Decode,
     /// False for `watch`: local only, never fetched.
     remote: bool,
+    /// An on-demand `get`: its (table, key as JSON text), released on unsubscribe.
+    interest: Option<(String, String)>,
 }
 
 enum Pending {
@@ -205,20 +207,45 @@ impl Client {
 
     fn sub_raw(&mut self, op: &str, args: serde_json::Value, fetch: bool) -> Result<SubId> {
         let (name, entry) = self.ops.entry(op)?;
-        let (plan, remote) = match entry.kind {
+        let mut interest = None;
+        let (plan, remote) = match &entry.kind {
             Kind::Collection(locate) => {
                 let (table, filter) = locate(&self.cx, args.clone())?;
                 (Plan::all(table, filter), fetch)
             }
             Kind::Local(compile) => (compile(&self.cx, args.clone())?, false),
-            _ => anyhow::bail!("{op:?} is not a collection or table query"),
+            Kind::Interest(table, get) => {
+                let (plan, pk) = get(&self.cx, args.clone())?;
+                interest = Some((table.clone(), serde_json::Value::from(pk).to_string()));
+                (plan, false)
+            }
+            _ => anyhow::bail!("{op:?} is not a collection, table query or get"),
         };
         let decode: Decode = |raw| Ok(Box::new(raw) as Box<dyn Any>);
-        self.add_sub(name, args, plan, decode, remote)
+        let id = self.add_sub(name, args, plan, decode, remote)?;
+        // An on-demand row: hold it (cached rows show at once), and fetch it
+        // if it isn't here yet.
+        if let Some((table, pk)) = interest {
+            let fetch = crate::op::sync::interest::retain(&self.db, &table, &pk)?;
+            if let Some(s) = self.subs.get_mut(&id) {
+                s.interest = Some((table, pk));
+            }
+            if fetch {
+                self.sync_soon()?;
+            }
+        }
+        Ok(id)
     }
 
     pub fn unsubscribe_raw(&mut self, sub: SubId) {
-        self.subs.remove(&sub);
+        if let Some(SubState {
+            interest: Some((table, pk)),
+            ..
+        }) = self.subs.remove(&sub)
+        {
+            // Best effort: a failure only means the row is evicted later.
+            let _ = crate::op::sync::interest::release(&self.db, &table, &pk);
+        }
     }
 
     /// Current rows as JSON objects, for any subscription.
@@ -241,7 +268,7 @@ impl Client {
     /// Run a registered query (or collection) against the local cache.
     pub fn query_local_raw(&self, op: &str, args: serde_json::Value) -> Result<serde_json::Value> {
         match self.ops.entry(op)?.1.kind {
-            Kind::Query | Kind::Collection(_) | Kind::Local(_) => {
+            Kind::Query | Kind::Collection(_) | Kind::Local(_) | Kind::Interest(..) => {
                 self.ops.run(&self.cx, &self.db, op, args)
             }
             _ => anyhow::bail!("{op:?} only runs on the server"),
@@ -367,6 +394,7 @@ impl Client {
                 snapshot,
                 decode,
                 remote,
+                interest: None,
             },
         );
         if remote {
