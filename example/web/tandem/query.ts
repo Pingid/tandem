@@ -1,7 +1,8 @@
-// Types for table queries (`store.query` / `store.live`), derived from a
-// table's row type alone: the generated `Ops` only says what a row looks
-// like, and everything here follows from it. The Rust side (`TableQuery`)
-// checks the same rules at runtime.
+// Types for table queries (`store.query` / `store.live`) and writes
+// (`store.insert` / `upsert` / `update` / `delete`), derived from a table's
+// row type: the generated `Ops` only says what a row (and an insert, and the
+// key) looks like, and everything here follows from it. The Rust side
+// (`TableQuery`, `TableWrite`) checks the same rules at runtime.
 //
 //   store.query("people", {
 //     select: ["email", "role"],
@@ -53,3 +54,20 @@ export type Selected<R, S extends keyof R> = { [K in S]: R[K] };
 
 /** The op behind `store.query("people", ...)`: Rust's `query_op`. */
 export const queryOp = (table: string) => `${table}.query`;
+
+// ---- writes ------------------------------------------------------------------
+
+/** Set columns on every row matching `where`. The primary key (`K`) can't change. */
+export type Update<R, K extends keyof R> = { where: Where<R>; set: Partial<Omit<R, K>> };
+
+/** Delete every row matching `where`. */
+export type Delete<R> = { where: Where<R> };
+
+/** An upsert row: whole when new; when it exists, its key plus the columns to change. */
+export type Upsert<R, I, K extends keyof R> = I | (Pick<R, K> & Partial<R>);
+
+/** What the server says a write did (Rust's `Written`). */
+export type Written<R> = { rows: R[]; removed: unknown[][] };
+
+/** The op behind `store.insert("people", ...)` and friends: Rust's `write_op`. */
+export const writeOp = (table: string) => `${table}.write`;

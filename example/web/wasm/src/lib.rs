@@ -32,5 +32,6 @@ pub async fn open(
     };
     tandem_example::migrate(&db).map_err(js_err)?;
 
-    Ok(JsClient::new(Client::new(Ctx::new().with(User(user)), db, tandem_example::ops())))
+    let client = Client::new(Ctx::new().with(User(user)), db, tandem_example::ops()).map_err(js_err)?;
+    Ok(JsClient::new(client))
 }

@@ -9,10 +9,10 @@
 //! | file | |
 //! |---|---|
 //! | `ops.gen.ts` | the app's `Ops` map and every arg/row/output type |
-//! | `store.ts` | `Store` (client in this thread) and `connect` (client in a Worker) |
+//! | `store.ts` | `Store` (client in this thread), `connect` (in a Worker), `connectShared` (one Worker for all tabs) |
 //! | `query.ts` | types for table queries (`store.query` / `store.live`) |
 //! | `worker.ts` | `serve`: the worker's side of `connect` |
-//! | `engine.ts`, `rpc.ts` | what those are built on; `rpc.ts` also suits the app's own workers |
+//! | `engine.ts`, `rpc.ts`, `channel.ts` | what those are built on; `rpc.ts` also suits the app's own workers |
 //! | `solid.ts`, `react.ts` | optional [`Adapter`]s |
 //!
 //! The sources are TypeScript with only erasable syntax, so bundlers, Bun,
@@ -42,6 +42,7 @@ impl Adapter {
 #[cfg(feature = "ts")]
 pub const CLIENT: &[(&str, &str)] = &[
     ("rpc.ts", include_str!("../ts/rpc.ts")),
+    ("channel.ts", include_str!("../ts/channel.ts")),
     ("engine.ts", include_str!("../ts/engine.ts")),
     ("query.ts", include_str!("../ts/query.ts")),
     ("store.ts", include_str!("../ts/store.ts")),
@@ -112,8 +113,8 @@ mod imp {
         collections: Vec<String>,
         calls: Vec<String>,
         sync: BTreeMap<String, Table>,
-        /// Queryable tables: name -> row type.
-        tables: BTreeMap<String, String>,
+        /// Synced tables with a query or write op, by name.
+        tables: BTreeMap<String, TableTs>,
     }
 
     impl TsOps {
@@ -125,23 +126,61 @@ mod imp {
             )
         }
 
-        /// A table with a query op: its row type, from its columns.
-        pub fn table_query(&mut self, table: &Table) {
-            let fields: Vec<String> = table
+        /// A table with a query op (`engine.queries`).
+        pub fn table_query(&mut self, table: &Table, scope: &str) {
+            let t = self.table(table, scope);
+            assert!(!t.query, "table {:?} queryable twice", table.name);
+            t.query = true;
+        }
+
+        /// A table with a write op (`engine.writes`).
+        pub fn table_write(&mut self, table: &Table, scope: &str) {
+            let t = self.table(table, scope);
+            assert!(!t.write, "table {:?} writable twice", table.name);
+            t.write = true;
+        }
+
+        fn table(&mut self, table: &Table, scope: &str) -> &mut TableTs {
+            let field = |c: &tandem_schema::Column, optional: bool| {
+                format!(
+                    "{:?}{}: {}",
+                    c.name,
+                    if optional { "?" } else { "" },
+                    column_ts(c)
+                )
+            };
+            let row: Vec<String> = table.columns.iter().map(|c| field(c, false)).collect();
+            // An insert may leave out what gets filled in: by the database
+            // (nullable, defaulted) or by the client (the scope).
+            let insert: Vec<String> = table
                 .columns
                 .iter()
-                .map(|c| format!("{:?}: {}", c.name, column_ts(c)))
+                .map(|c| field(c, c.nullable || c.default.is_some() || c.name == scope))
                 .collect();
-            let row = format!("{{ {} }}", fields.join("; "));
+            let row = format!("{{ {} }}", row.join("; "));
             // Json columns' types refer to `JsonValue`: make sure it's declared.
             if row.contains("JsonValue") {
                 self.decls.add::<serde_json::Value>();
             }
-            assert!(
-                self.tables.insert(table.name.clone(), row).is_none(),
-                "table {:?} queryable twice",
-                table.name
-            );
+            let key = table
+                .pk
+                .0
+                .iter()
+                .map(|k| format!("{k:?}"))
+                .collect::<Vec<_>>();
+            self.tables
+                .entry(table.name.clone())
+                .or_insert_with(|| TableTs {
+                    row,
+                    insert: format!("{{ {} }}", insert.join("; ")),
+                    key: if key.is_empty() {
+                        "never".into()
+                    } else {
+                        key.join(" | ")
+                    },
+                    query: false,
+                    write: false,
+                })
         }
 
         pub fn collection<A: TS + 'static, R: TS + 'static>(&mut self, name: &str) {
@@ -172,20 +211,38 @@ mod imp {
             let tables: Vec<String> = self
                 .tables
                 .iter()
-                .map(|(name, row)| format!("    {name:?}: {{ row: {row} }};"))
+                .map(|(name, t)| {
+                    format!(
+                        "    {name:?}: {{\n      row: {};\n      insert: {};\n      key: {};\n      query: {};\n      write: {};\n    }};",
+                        t.row, t.insert, t.key, t.query, t.write
+                    )
+                })
                 .collect();
             format!(
                 "{HEADER}\n{}\nexport type Ops = {{\n  collections: {{\n{}\n  }};\n  calls: {{\n{}\n  }};\n  tables: {{\n{}\n  }};\n}};\n",
-                self.decls
-                    .out
-                    .iter()
-                    .map(|d| format!("{d}\n"))
-                    .collect::<String>(),
+                {
+                    let mut decls: Vec<_> = self.decls.out.iter().collect();
+                    decls.sort();
+                    decls
+                        .iter()
+                        .map(|(_, d)| format!("{d}\n"))
+                        .collect::<String>()
+                },
                 self.collections.join("\n"),
                 self.calls.join("\n"),
                 tables.join("\n"),
             )
         }
+    }
+
+    struct TableTs {
+        row: String,
+        /// The row, with columns the database can fill (nullable, defaulted) optional.
+        insert: String,
+        /// The primary key columns, as a union of names.
+        key: String,
+        query: bool,
+        write: bool,
     }
 
     /// A column's TS type: from its marker when the schema recorded one, else
@@ -215,7 +272,10 @@ mod imp {
         /// Distinct types can share a TS name (ts-rs maps `serde_json::Value`
         /// and its own JSON helper both to `JsonValue`): declare each name once.
         names: HashSet<String>,
-        out: Vec<String>,
+        /// Declarations by name. Sorted when rendered: visiting order can
+        /// differ between builds (which of two same-named types comes first),
+        /// and the generated file must not.
+        out: Vec<(String, String)>,
     }
 
     impl Default for Decls {
@@ -237,12 +297,14 @@ mod imp {
             }
             // Primitives and containers (`Vec<Movie>`) have no declaration of
             // their own, but their dependencies (`Movie`) still do.
-            if T::output_path().is_some() && self.names.insert(T::ident(&self.cfg)) {
+            // `ident` only for named types: ts-rs panics on it for the rest.
+            let ident = T::output_path().map(|_| T::ident(&self.cfg));
+            if let Some(ident) = ident.filter(|i| self.names.insert(i.clone())) {
                 let docs = T::docs()
                     .map(|d| format!("{}\n", d.trim_end()))
                     .unwrap_or_default();
                 self.out
-                    .push(format!("{docs}export {}", T::decl(&self.cfg)));
+                    .push((ident, format!("{docs}export {}", T::decl(&self.cfg))));
             }
             T::visit_dependencies(self);
             // `Vec<Movie>` reports `Movie` as a generic, not a dependency.

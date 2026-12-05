@@ -18,7 +18,11 @@ pub use server::start_server;
 /// Every op, for both sides: the server dispatches through it, the wasm
 /// client runs collections locally with it. One definition, so they agree.
 pub fn ops() -> Router {
-    let engine = SyncEngine::new();
+    ops_with(&SyncEngine::new())
+}
+
+/// `ops()` on a given engine: the server keeps the engine, to compact it.
+pub fn ops_with(engine: &SyncEngine) -> Router {
     Router::new()
         .bundle(query::<Movies>())
         .bundle(mutation::<AddMedia>())
@@ -29,6 +33,9 @@ pub fn ops() -> Router {
         .bundle(engine.sync::<Media>())
         // `media.query`: typed queries over those rows, run on the client.
         .bundle(engine.queries::<Media>())
+        // `media.write`: insert/upsert/update/delete on the client's own
+        // SQLite; synced to the server in the background.
+        .bundle(engine.writes::<Media>())
 }
 
 /// The app's own tables, on both sides. The server then runs `ops().install(db)`.
@@ -64,9 +71,21 @@ impl TableDef for Media {
 }
 
 impl SyncTable for Media {
-    fn scope(cx: &Ctx) -> Result<Filter> {
+    /// Each row belongs to one user, by `user_id`.
+    const SCOPE: &'static str = "user_id";
+
+    fn scope(cx: &Ctx) -> Result<String> {
         let User(id) = cx.require()?;
-        Ok(Filter::new("user_id = ?", [id.clone()]))
+        Ok(id.clone())
+    }
+
+    /// Runs on the client for `store.insert`/`update`, and on the server for
+    /// every pushed row.
+    fn validate(_: &Ctx, row: &tandem::sql::RawRow) -> Result<()> {
+        let title = row.get("title").and_then(|t| t.as_str()).unwrap_or("");
+        tandem::anyhow::ensure!(!title.trim().is_empty(), "title: can't be empty");
+        tandem::anyhow::ensure!(title.len() <= 200, "title: at most 200 characters");
+        Ok(())
     }
 }
 

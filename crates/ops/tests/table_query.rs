@@ -5,7 +5,7 @@ use serde_json::{Value as Json, json};
 use tandem_ops::op::{SyncEngine, SyncTable};
 use tandem_ops::rusqlite::{Connection, params};
 use tandem_ops::wire::{ClientMsg, ServerMsg};
-use tandem_ops::{Client, Ctx, Event, Filter, Result, Router};
+use tandem_ops::{Client, Ctx, Event, Result, Router};
 use tandem_schema::{Bool, Integer, Sql, Table, TableDef, Text};
 
 struct Owner(String);
@@ -25,9 +25,11 @@ impl TableDef for People {
 }
 
 impl SyncTable for People {
-    fn scope(cx: &Ctx) -> Result<Filter> {
+    const SCOPE: &'static str = "owner";
+
+    fn scope(cx: &Ctx) -> Result<String> {
         let Owner(o) = cx.require()?;
-        Ok(Filter::new("owner = ?", [o.clone()]))
+        Ok(o.clone())
     }
 }
 
@@ -58,7 +60,7 @@ impl World {
             .unwrap();
         let cx = || Ctx::new().with(Owner("ann".into()));
         World {
-            client: Client::new(cx(), local, self::ops()),
+            client: Client::new(cx(), local, self::ops()).unwrap(),
             ops,
             server,
         }
@@ -75,7 +77,7 @@ impl World {
 
     /// Pull, deliver every message, and return the events that came out.
     fn pull(&mut self) -> Vec<Event> {
-        self.client.call_raw("sync.pull", json!({})).unwrap();
+        self.client.call_raw("sync", json!({})).unwrap();
         while let Some(msg) = self.client.poll_outgoing() {
             let reply = self
                 .ops

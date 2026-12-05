@@ -4,9 +4,10 @@
 //!   cargo run -p tandem-example        # this: web/tandem/*.ts, then :3001
 //!   bun run --cwd example/web dev:client   # the Solid demo, :5181
 
+use tandem::op::SyncEngine;
 use tandem::rusqlite::{Connection, params};
 use tandem::ts::Adapter;
-use tandem_example::{migrate, ops, start_server};
+use tandem_example::{migrate, ops_with, start_server};
 
 /// The web demo's copy of the JS client plus its `ops.gen.ts`. Committed, so
 /// a fresh checkout type-checks; a test keeps it current.
@@ -15,7 +16,8 @@ const TS_ADAPTERS: &[Adapter] = &[Adapter::Solid];
 
 #[tokio::main]
 async fn main() {
-    let router = ops();
+    let engine = SyncEngine::new();
+    let router = ops_with(&engine);
     tandem::ts::write(TS_DIR, &router, TS_ADAPTERS).unwrap();
 
     let db = Connection::open_in_memory().unwrap();
@@ -23,14 +25,17 @@ async fn main() {
     router.install(&db).unwrap();
     seed(&db);
 
-    start_server(router, db).await
+    start_server(router, engine, db).await
 }
 
 #[test]
 fn generated_ts_is_current() {
-    for (name, want) in tandem::ts::files(&ops(), TS_ADAPTERS) {
+    for (name, want) in tandem::ts::files(&tandem_example::ops(), TS_ADAPTERS) {
         let have = std::fs::read_to_string(format!("{TS_DIR}/{name}")).unwrap_or_default();
-        assert!(have == want, "web/tandem/{name} is stale: run `cargo run -p tandem-example`");
+        assert!(
+            have == want,
+            "web/tandem/{name} is stale: run `cargo run -p tandem-example`"
+        );
     }
 }
 

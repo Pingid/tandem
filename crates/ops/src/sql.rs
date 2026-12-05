@@ -16,6 +16,14 @@ use tandem_schema::{Column, Logical, Table, Ty};
 
 use crate::Result;
 
+/// A transaction for something that writes: `BEGIN IMMEDIATE`, which takes the
+/// write lock up front. A deferred one that reads first fails outright (not
+/// after `busy_timeout`) if another connection commits before it writes, which
+/// a pool of connections makes common.
+pub fn write_tx(db: &Connection) -> rusqlite::Result<rusqlite::Transaction<'_>> {
+    rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)
+}
+
 /// A row on the wire: column name -> value. Typed (`C::Row`) only at the edges.
 pub type RawRow = Map<String, Json>;
 
@@ -46,10 +54,17 @@ impl Filter {
 /// caller's job (the client re-runs every subscription on the table).
 pub(crate) fn reconcile(db: &Connection, t: &Table, f: &Filter, fresh: &[RawRow]) -> Result<()> {
     let tx = db.unchecked_transaction()?;
-    let before = select(&tx, t, f)?;
+    // The server's rows, not local edits: a synced table mustn't push them back.
+    crate::op::sync::clock::quietly(&tx, || reconcile_in(&tx, t, f, fresh))?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn reconcile_in(tx: &Connection, t: &Table, f: &Filter, fresh: &[RawRow]) -> Result<()> {
+    let before = select(tx, t, f)?;
 
     // New / changed rows.
-    upsert(&tx, t, fresh)?;
+    upsert(tx, t, fresh)?;
 
     // Missing rows: cached as matching, but the server no longer returns them.
     let keep: HashSet<String> = fresh
@@ -61,9 +76,7 @@ pub(crate) fn reconcile(db: &Connection, t: &Table, f: &Filter, fresh: &[RawRow]
         .map(|r| key(t, r))
         .filter(|k| !keep.contains(&Json::from(k.clone()).to_string()))
         .collect();
-    delete_keys(&tx, t, &gone)?;
-
-    tx.commit()?;
+    delete_keys(tx, t, &gone)?;
     Ok(())
 }
 

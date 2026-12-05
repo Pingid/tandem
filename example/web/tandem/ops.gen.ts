@@ -1,48 +1,64 @@
 // Generated from the app's `ops()` by tandem. Do not edit by hand.
 
-/**
- * A plain query: a projection, runnable locally or remotely.
- */
-export type Movies = Record<symbol, never>;
-export type Movie = { id: string, title: string, };
 export type AddMedia = { id: string, kind: number, title: string, };
-export type RemoveMedia = { id: string, };
 /**
- * The user's movies.
+ * One cell's latest value and who wrote it. For `col: "__row"`, `value` is
+ * whether the row exists.
  */
-export type MyMovies = Record<symbol, never>;
+export type Change = { table: string, pk: Array<JsonValue>, col: string, value: JsonValue, hlc: number, site: string, };
+/**
+ * Changes from `site`, up to its version `until`.
+ */
+export type ChangeSet = { site: string, until: number, changes: Array<Change>, };
+export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 /**
  * A full row: what collections cache.
  */
 export type Media = { id: string, user_id: string, kind: number, title: string, };
+export type Movie = { id: string, title: string, };
+/**
+ * A plain query: a projection, runnable locally or remotely.
+ */
+export type Movies = Record<symbol, never>;
 /**
  * All the user's media: overlaps `MyMovies`.
  */
 export type MyMedia = Record<symbol, never>;
 /**
- * The op every client calls. Args are filled in by the client from its cache.
+ * The user's movies.
  */
-export type Pull = { since?: number, epoch?: string, };
-export type Pulled = { epoch: string, cursor: number, 
+export type MyMovies = Record<symbol, never>;
+export type RemoveMedia = { id: string, };
 /**
- * The client's cursor was from another epoch (or it had none): `tables`
- * is everything in scope, and the client clears its synced tables first.
+ * The sync op's args. The client fills them in (`prepare`); call it with `{}`.
  */
-reset: boolean, 
+export type Sync = { site?: string, 
 /**
- * Only tables with changes.
+ * The server the client last synced with: `since` and `push` are relative to it.
  */
-tables: { [key in string]: Changes }, };
-export type Changes = { 
+server?: string, since?: number, push?: ChangeSet, };
+export type Synced = { 
 /**
- * Whole rows, new or changed.
+ * The server's site.
  */
-rows: Array<{ [key in string]: JsonValue }>, 
+site: string, 
 /**
- * Primary keys (in pk column order) to delete: deleted, or out of scope now.
+ * The push's `until`: the client's changes up to here are on the server.
  */
-removed: Array<Array<JsonValue>>, };
-export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
+acked: number, 
+/**
+ * Pushed cells the server took.
+ */
+applied: number, 
+/**
+ * Pushed rows the server refused; `pull` carries its version of them.
+ */
+rejected: number, 
+/**
+ * The client was behind the server's compaction: `pull` is everything,
+ * and the client drops rows it doesn't mention (deleted meanwhile).
+ */
+reset: boolean, pull: ChangeSet, };
 
 export type Ops = {
   collections: {
@@ -53,9 +69,15 @@ export type Ops = {
     "media.movies": { args: Movies; output: Array<Movie>; mutation: false };
     "media.add": { args: AddMedia; output: null; mutation: true };
     "media.remove": { args: RemoveMedia; output: boolean; mutation: true };
-    "sync.pull": { args: Pull; output: Pulled; mutation: false };
+    "sync": { args: Sync; output: Synced; mutation: false };
   };
   tables: {
-    "media": { row: { "id": string; "user_id": string; "kind": number; "title": string } };
+    "media": {
+      row: { "id": string; "user_id": string; "kind": number; "title": string };
+      insert: { "id": string; "user_id"?: string; "kind": number; "title": string };
+      key: "id";
+      query: true;
+      write: true;
+    };
   };
 };

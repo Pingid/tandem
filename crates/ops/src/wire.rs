@@ -16,7 +16,15 @@ pub struct ClientMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMsg {
-    Reply { id: ReqId, output: serde_json::Value },
-    Error { id: ReqId, message: String },
-    // TODO: unsolicited `Changed { table }` / pushed results for live subscriptions.
+    Reply {
+        id: ReqId,
+        output: serde_json::Value,
+    },
+    Error {
+        id: ReqId,
+        message: String,
+    },
+    /// Unsolicited, no id: data this client syncs changed elsewhere, so sync
+    /// now. For transports that can push (WebSocket, SSE).
+    Changed,
 }

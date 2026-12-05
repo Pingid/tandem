@@ -85,11 +85,15 @@ pub struct Client {
     done: HashMap<ReqId, std::result::Result<serde_json::Value, String>>,
     outbox: VecDeque<ClientMsg>,
     events: VecDeque<Event>,
+    /// A local write landed while a sync was in flight: sync again after it.
+    sync_again: bool,
 }
 
 impl Client {
-    pub fn new(cx: Ctx, db: Connection, ops: Router) -> Self {
-        Self {
+    /// Runs `ops.install(&db)` (sync's clocks and triggers) on the cache first.
+    pub fn new(cx: Ctx, db: Connection, ops: Router) -> Result<Self> {
+        ops.install(&db)?;
+        Ok(Self {
             cx,
             db,
             ops,
@@ -99,7 +103,8 @@ impl Client {
             done: Default::default(),
             outbox: Default::default(),
             events: Default::default(),
-        }
+            sync_again: false,
+        })
     }
 
     // ---- app -> client --------------------------------------------------------
@@ -271,6 +276,7 @@ impl Client {
         let (id, result) = match msg {
             ServerMsg::Reply { id, output } => (id, Ok(output)),
             ServerMsg::Error { id, message } => (id, Err(message)),
+            ServerMsg::Changed => return self.sync_soon(),
         };
         let Some(pending) = self.inflight.remove(&id) else {
             return Ok(()); // unknown or stale
@@ -313,9 +319,12 @@ impl Client {
                     self.events.push_back(Event::Done(id));
                 } else if let Err(message) = result {
                     self.events.push_back(Event::Failed {
-                        op: op.into(),
+                        op: op.clone(),
                         message,
                     });
+                }
+                if std::mem::take(&mut self.sync_again) {
+                    self.sync_soon()?;
                 }
             }
         }
@@ -363,6 +372,10 @@ impl Client {
     /// Send `op`, handled per how it was registered.
     fn call_as(&mut self, op: &str, args: serde_json::Value, quiet: bool) -> Result<ReqId> {
         let (name, entry) = self.ops.entry(op)?;
+        if let Kind::LocalWrite(table) = &entry.kind {
+            let table = table.clone();
+            return self.write_local(&name, args, &table);
+        }
         let (pending, args) = match &entry.kind {
             Kind::Mutation => (Pending::Mutation, args),
             Kind::Custom { prepare, .. } => {
@@ -381,6 +394,37 @@ impl Client {
             _ => (Pending::Call, args),
         };
         Ok(self.send(pending, &name, args))
+    }
+
+    /// A local write (`"<table>.write"`): run it on the cache now, finish the
+    /// call at once, and sync it to the server in the background. A write that
+    /// fails (bad column, `validate`) fails the call and changes nothing.
+    fn write_local(&mut self, op: &str, args: serde_json::Value, table: &str) -> Result<ReqId> {
+        let tx = self.db.unchecked_transaction()?;
+        let out = self.ops.run(&self.cx, &tx, op, args)?;
+        tx.commit()?;
+        let id = self.next();
+        self.done.insert(id, Ok(out));
+        self.events.push_back(Event::Done(id));
+        self.refresh_local(table)?;
+        self.sync_soon()?;
+        Ok(id)
+    }
+
+    /// Send the `on_refetch` ops (sync) now, or right after the one in flight.
+    fn sync_soon(&mut self) -> Result<()> {
+        for op in self.ops.refetch_ops() {
+            let busy = self
+                .inflight
+                .values()
+                .any(|p| matches!(p, Pending::Custom { op: o, .. } if *o == op));
+            if busy {
+                self.sync_again = true;
+            } else {
+                self.call_as(&op, serde_json::json!({}), true)?;
+            }
+        }
+        Ok(())
     }
 
     /// Run a custom op's `apply` in a transaction, then re-run what it touched.

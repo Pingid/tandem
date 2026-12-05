@@ -1,98 +1,89 @@
-//! Table sync on top of `tandem`'s ops: the server records every change with
-//! triggers, the client pulls what changed since its cursor.
+//! The engine: the tables it syncs, and the one op that syncs them.
 //!
-//! ```ignore
-//! let engine = SyncEngine::new();
-//! let ops = Router::new().bundle(engine.sync::<Media>());
-//! ops.install(&server_db)?;  // server only: clock, tombstones, triggers
-//! sync::pull(&mut client)?;  // or `client.refetch_all()`, which every mutation does
+//! ```text
+//! client                                         server (scope from auth)
+//!   sync { site, server?, since, push }   ──▶    merge push (checked), then
+//!                                         ◀──    synced { site, acked, pull }
 //! ```
 //!
-//! Server tables (made by `install`):
-//! - `_sync_clock(epoch, v)`: one counter for every synced table, so a pull is
-//!   one cursor and one consistent snapshot. `epoch` changes if the db is
-//!   recreated, which tells clients to start over.
-//! - `_sync_rows(_tbl, _pk, _v)`: the version each live row last changed at.
-//! - `_dead_<table>`: old images of deleted and updated rows, same columns as
-//!   the table. The scope filter runs on them as it does on live rows, so a
-//!   client only learns about removals of rows it was allowed to see, and a row
-//!   that moves out of its scope (an update) arrives as a removal.
-//!
-//! TODO: compact `_dead_*` (drop rows older than a horizon; clients behind it reset).
-//! TODO: page large pulls; push (`ServerMsg::Notify`) instead of polling.
-//! TODO: index-friendly change lookup (join from `_sync_rows` instead of `IN`).
+//! - `push`: the client's changes since the server last acknowledged
+//!   (`acked`), minus what it got from the server.
+//! - `pull`: the server's changes since `since`, minus what came from this
+//!   client (no echo). `since` counts only if `server` is the server's site:
+//!   a server whose database was replaced sends everything.
+//! - The server keeps no per-client state; the client keeps its cursors in
+//!   `_sync_meta`.
 
-use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value as Json;
-
 use tandem_schema::Table;
 
 use crate::op::{Custom, Op};
-use crate::rusqlite::types::Value as Sql;
-use crate::rusqlite::{Connection, OptionalExtension, params, params_from_iter};
-use crate::sql::{RawRow, delete_keys, key, quote, select, upsert};
-use crate::{Bundle, Ctx, Filter, Result, Router};
+use crate::rusqlite::Connection;
+use crate::sql::RawRow;
+use crate::{Bundle, Ctx, Result, Router};
 
 use super::SyncTable;
+use super::changes::{self, ChangeSet, Scoped};
+use super::clock;
 
-/// The op every client calls. Args are filled in by the client from its cache.
+/// The sync op's args. The client fills them in (`prepare`); call it with `{}`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct Pull {
-    #[serde(default)]
+pub struct Sync {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub site: Option<String>,
+    /// The server the client last synced with: `since` and `push` are relative to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "ts", ts(optional))]
+    pub server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
     pub since: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts", ts(optional))]
-    pub epoch: Option<String>,
+    pub push: Option<ChangeSet>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct Pulled {
-    pub epoch: String,
-    pub cursor: i64,
-    /// The client's cursor was from another epoch (or it had none): `tables`
-    /// is everything in scope, and the client clears its synced tables first.
+pub struct Synced {
+    /// The server's site.
+    pub site: String,
+    /// The push's `until`: the client's changes up to here are on the server.
+    pub acked: i64,
+    /// Pushed cells the server took.
+    pub applied: usize,
+    /// Pushed rows the server refused; `pull` carries its version of them.
+    pub rejected: usize,
+    /// The client was behind the server's compaction: `pull` is everything,
+    /// and the client drops rows it doesn't mention (deleted meanwhile).
+    #[serde(default)]
     pub reset: bool,
-    /// Only tables with changes.
-    pub tables: BTreeMap<String, Changes>,
+    pub pull: ChangeSet,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
-pub struct Changes {
-    /// Whole rows, new or changed.
-    pub rows: Vec<RawRow>,
-    /// Primary keys (in pk column order) to delete: deleted, or out of scope now.
-    pub removed: Vec<Vec<Json>>,
+impl Op for Sync {
+    const NAME: &'static str = "sync";
+    type Output = Synced;
 }
 
-impl Op for Pull {
-    const NAME: &'static str = "sync.pull";
-    type Output = Pulled;
-}
-
-// /// Ask the server for changes. The reply is applied to the cache when it lands
-// /// (`Changed` for every subscription or watch on a table it touched).
-// pub fn pull(client: &mut Client) -> Result<ReqId> {
-//     client.call_raw(Pull::NAME, serde_json::json!({}))
-// }
-
+/// A table registered with the engine.
 #[derive(Clone)]
-pub(super) struct Synced {
-    pub(super) table: Table,
-    scope: fn(&Ctx) -> Result<Filter>,
+pub(crate) struct SyncedTable {
+    pub table: Table,
+    pub scope_col: &'static str,
+    pub scope: fn(&Ctx) -> Result<String>,
+    pub validate: fn(&Ctx, &RawRow) -> Result<()>,
 }
 
-/// The shared side of sync: one clock, one pull op, any number of tables.
-/// Cheap to clone; clones share the table list.
+/// The shared side of sync: one op, any number of tables. Cheap to clone;
+/// clones share the table list.
 #[derive(Clone, Default)]
 pub struct SyncEngine {
-    tables: Arc<Mutex<Vec<Synced>>>,
+    tables: Arc<Mutex<Vec<SyncedTable>>>,
 }
 
 impl SyncEngine {
@@ -100,17 +91,16 @@ impl SyncEngine {
         Self::default()
     }
 
-    /// A bundle that adds `T` to this engine. The first one registered on a
-    /// router also brings the engine's op, `install` step and refetch hook.
+    /// A bundle that syncs `T`. The first one on a router also brings the
+    /// `sync` op. `Router::install` creates the clocks and triggers: run it on
+    /// both the server's database and each client's.
     pub fn sync<T: SyncTable>(&self) -> impl Bundle + use<T> {
         let engine = self.clone();
         #[cfg_attr(not(feature = "ts"), allow(unused_mut))]
         move |mut router: Router| {
             let table = T::table_def();
-
             #[cfg(feature = "ts")]
             router.ts.sync::<T>();
-
             {
                 let mut tables = engine.tables.lock().unwrap();
                 assert!(
@@ -118,12 +108,15 @@ impl SyncEngine {
                     "table {:?} synced twice",
                     table.name
                 );
-                tables.push(Synced {
+                tables.push(SyncedTable {
                     table,
+                    scope_col: T::SCOPE,
                     scope: T::scope,
+                    validate: T::validate,
                 });
             }
-            if router.has(Pull::NAME) {
+            let router = router.on_install(|db| clock::install(db, &T::table_def(), T::SCOPE));
+            if router.has(Sync::NAME) {
                 router
             } else {
                 engine.register(router)
@@ -131,248 +124,191 @@ impl SyncEngine {
         }
     }
 
-    fn register(&self, router: Router) -> Router {
-        let (serve, prepare, apply, install) =
-            (self.clone(), self.clone(), self.clone(), self.clone());
-        router
-            .bundle(
-                Custom::new(move |cx, db, p: Pull| serve.serve(cx, db, p))
-                    .prepare(move |_, db, _| prepare.prepare(db))
-                    .apply(move |_, db, out| apply.apply(db, out))
-                    .on_refetch(),
-            )
-            .on_install(move |db| install.install(db))
+    pub(crate) fn assert_synced<T: SyncTable>(&self, what: &str) {
+        let name = T::table_def().name;
+        assert!(
+            self.tables
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.table.name == name),
+            "engine.{what}::<{0}>(): bundle engine.sync::<{0}>() first",
+            std::any::type_name::<T>()
+        );
     }
 
-    pub(super) fn tables(&self) -> Vec<Synced> {
-        self.tables.lock().unwrap().clone()
+    fn register(&self, router: Router) -> Router {
+        let (serve, prepare, apply) = (self.clone(), self.clone(), self.clone());
+        router.bundle(
+            Custom::new(move |cx, db, s: Sync| serve.serve(cx, db, s))
+                .prepare(move |cx, db, _| prepare.prepare(cx, db))
+                .apply(move |cx, db, out| apply.apply(cx, db, out))
+                .on_refetch(),
+        )
+    }
+
+    /// Every table, with `cx`'s scope for it.
+    fn scoped(&self, cx: &Ctx) -> Result<Vec<Scoped>> {
+        self.tables
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                Ok(Scoped {
+                    scope: (t.scope)(cx)?,
+                    table: t.clone(),
+                })
+            })
+            .collect()
     }
 
     // ---- server ---------------------------------------------------------------
 
-    /// Create the clock, tombstone tables and triggers, and start tracking rows
-    /// that already exist. Idempotent.
-    ///
-    /// Sets `recursive_triggers` on `db`, so `INSERT OR REPLACE` records the row
-    /// it replaces. That pragma is per connection: set it on any other
-    /// connection that writes synced tables.
-    fn install(&self, db: &Connection) -> Result<()> {
-        db.pragma_update(None, "recursive_triggers", true)?;
-        db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS _sync_clock (epoch TEXT NOT NULL, v INTEGER NOT NULL);
-             INSERT INTO _sync_clock SELECT lower(hex(randomblob(8))), 0
-                 WHERE NOT EXISTS (SELECT 1 FROM _sync_clock);
-             CREATE TABLE IF NOT EXISTS _sync_rows (
-                 _tbl TEXT NOT NULL, _pk TEXT NOT NULL, _v INTEGER NOT NULL,
-                 PRIMARY KEY (_tbl, _pk)
-             ) WITHOUT ROWID;
-             CREATE INDEX IF NOT EXISTS _sync_rows_v ON _sync_rows (_tbl, _v);",
-        )?;
-        for s in self.tables() {
-            db.execute_batch(&triggers(&s.table))?;
-        }
-        Ok(())
+    /// Merge the push (checked against `cx`), then answer with what the client
+    /// hasn't seen. Runs in the router's transaction.
+    fn serve(&self, cx: &Ctx, db: &Connection, s: Sync) -> Result<Synced> {
+        let tables = self.scoped(cx)?;
+        let (from, push) = (s.site.unwrap_or_default(), s.push.unwrap_or_default());
+        anyhow::ensure!(
+            push.changes.is_empty() || push.site == from,
+            "sync: push from {:?} in a request from {:?}",
+            push.site,
+            from
+        );
+        let merged = changes::apply(db, &tables, &push, Some(cx))?;
+        changes::restamp(db, &tables, &merged.rejected)?;
+        let site = clock::site(db)?;
+        let since = match s.server {
+            Some(server) if server == site => s.since.unwrap_or(0),
+            _ => 0,
+        };
+        // Tombstones up to `compacted` are gone: a client that hasn't seen
+        // them can't learn of those deletes, so it starts over.
+        let compacted: i64 = clock::get(db, "compacted")?.unwrap_or(0);
+        let reset = since > 0 && since < compacted;
+        let since = if reset { 0 } else { since };
+        // A reset lists everything, the client's own cells too: it drops
+        // whatever the list leaves out.
+        let pull = changes::collect(db, &tables, since, (!reset).then_some(from.as_str()))?;
+        Ok(Synced {
+            site,
+            acked: push.until,
+            applied: merged.applied,
+            rejected: merged.rejected.len(),
+            reset,
+            pull,
+        })
     }
 
-    /// Everything in `cx`'s scope that changed after `p.since`. Runs in one
-    /// transaction (the router's), so all tables come from the same snapshot.
-    fn serve(&self, cx: &Ctx, db: &Connection, p: Pull) -> Result<Pulled> {
-        let (epoch, cursor): (String, i64) =
-            db.query_row("SELECT epoch, v FROM _sync_clock", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-        let reset = p.epoch.as_deref() != Some(epoch.as_str());
-        let since = if reset { 0 } else { p.since.unwrap_or(0) };
+    /// The server's write counter: take it before handling a request, then
+    /// ask [`SyncEngine::changed_scopes`] whom the request's writes concern.
+    pub fn version(db: &Connection) -> Result<i64> {
+        Ok(clock::get(db, "ver")?.unwrap_or(0))
+    }
 
-        let mut tables = BTreeMap::new();
-        for s in self.tables() {
-            let t = &s.table;
-            let scope = (s.scope)(cx)?;
-
-            if since == 0 {
-                let rows = select(db, t, &scope)?;
-                if !rows.is_empty() {
-                    tables.insert(
-                        t.name.clone(),
-                        Changes {
-                            rows,
-                            removed: vec![],
-                        },
-                    );
-                }
-                continue;
-            }
-
-            let changed = scope.clone().and(Filter::new(
-                format!(
-                    "{} IN (SELECT _pk FROM _sync_rows WHERE _tbl = ? AND _v > ?)",
-                    pk_json(t, "")
-                ),
-                [Sql::from(t.name.clone()), Sql::from(since)],
-            ));
-            let rows = select(db, t, &changed)?;
-
-            // Old images in scope, minus keys that are (still or again) live in
-            // scope: an in-scope update leaves a tombstone too.
-            let live: HashSet<String> = rows
-                .iter()
-                .map(|r| Json::from(key(t, r)).to_string())
-                .collect();
-            let mut stmt = db.prepare(&format!(
-                "SELECT DISTINCT {} FROM {} WHERE ({}) AND _v > ?",
-                pk_json(t, ""),
-                quote(&dead(t)),
-                scope.sql
-            ))?;
-            let params = scope.params.iter().cloned().chain([Sql::from(since)]);
-            let mut removed = vec![];
-            for k in stmt.query_map(params_from_iter(params), |r| r.get::<_, String>(0))? {
-                let k: Vec<Json> = serde_json::from_str(&k?)?;
-                if !live.contains(&Json::from(k.clone()).to_string()) {
-                    removed.push(k);
-                }
-            }
-
-            if !rows.is_empty() || !removed.is_empty() {
-                tables.insert(t.name.clone(), Changes { rows, removed });
-            }
+    /// The scopes with changes after `since` (a [`SyncEngine::version`]):
+    /// tell their other connections `ServerMsg::Changed`.
+    ///
+    /// ```ignore
+    /// let before = SyncEngine::version(&db)?;
+    /// let reply = ops.dispatch(&cx, &db, msg);
+    /// for scope in SyncEngine::changed_scopes(&db, before)? { notify(&scope) }
+    /// ```
+    pub fn changed_scopes(db: &Connection, since: i64) -> Result<Vec<String>> {
+        if clock::get::<String>(db, "site")?.is_none() {
+            return Ok(vec![]);
         }
-        Ok(Pulled {
-            epoch,
-            cursor,
-            reset,
-            tables,
-        })
+        let mut stmt = db.prepare("SELECT DISTINCT scope FROM _sync_clock WHERE ver > ?")?;
+        let scopes = stmt.query_map([since], |r| r.get(0))?;
+        Ok(scopes.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Forget rows deleted more than `max_age_ms` ago: their tombstones and
+    /// cell clocks, which otherwise stay forever. Run it now and then, on the
+    /// server (a client behind the horizon then resyncs from scratch, so it
+    /// can't keep a deleted row alive) and, if you like, on clients (they
+    /// keep tombstones they haven't pushed yet). Returns the rows forgotten.
+    pub fn compact(&self, db: &Connection, max_age_ms: i64) -> Result<usize> {
+        let tables: Vec<_> = self
+            .tables
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| t.table.clone())
+            .collect();
+        let tx = crate::sql::write_tx(db)?;
+        let n = clock::compact(&tx, &tables, max_age_ms)?;
+        tx.commit()?;
+        Ok(n)
     }
 
     // ---- client ---------------------------------------------------------------
 
-    fn prepare(&self, db: &Connection) -> Result<Pull> {
-        Ok(match cursor(db)? {
-            Some((epoch, since)) => Pull {
-                since: Some(since),
-                epoch: Some(epoch),
-            },
-            None => Pull::default(),
-        })
-    }
-
-    /// Write a reply into the cache. Replies can land out of order (a pull
-    /// from `refetch_all` racing one from a mutation): older ones are dropped.
-    fn apply(&self, db: &Connection, out: Pulled) -> Result<Vec<String>> {
-        let stored = cursor(db)?;
-        let same_epoch = stored.as_ref().is_some_and(|(e, _)| *e == out.epoch);
-        let stale = match &stored {
-            Some((_, v)) if same_epoch => out.cursor <= *v,
-            // A delta against an epoch we no longer hold.
-            _ => !out.reset,
-        };
-        if stale {
-            return Ok(vec![]);
-        }
-
-        let synced = self.tables();
-        let mut touched = vec![];
-        if out.reset {
-            for s in &synced {
-                db.execute(&format!("DELETE FROM {}", quote(&s.table.name)), [])?;
-                touched.push(s.table.name.clone());
-            }
-        }
-        for (name, changes) in out.tables {
-            let Some(s) = synced.iter().find(|s| s.table.name == name) else {
-                anyhow::bail!("pull returned unknown table {name:?}");
-            };
-            delete_keys(db, &s.table, &changes.removed)?;
-            upsert(db, &s.table, &changes.rows)?;
-            touched.push(name);
-        }
-
-        db.execute("DELETE FROM _sync_cursor", [])?;
-        db.execute(
-            "INSERT INTO _sync_cursor (epoch, v) VALUES (?, ?)",
-            params![out.epoch, out.cursor],
-        )?;
-        touched.sort();
-        touched.dedup();
-        Ok(touched)
-    }
-}
-
-/// The client's position: `(epoch, cursor)` of the last applied pull.
-fn cursor(db: &Connection) -> Result<Option<(String, i64)>> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS _sync_cursor (epoch TEXT NOT NULL, v INTEGER NOT NULL)",
-    )?;
-    Ok(db
-        .query_row("SELECT epoch, v FROM _sync_cursor", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .optional()?)
-}
-
-fn dead(t: &Table) -> String {
-    format!("_dead_{}", t.name)
-}
-
-/// `json_array(<prefix>"a", <prefix>"b")`: a pk as one comparable text value.
-fn pk_json(t: &Table, prefix: &str) -> String {
-    let cols: Vec<_> =
-        t.pk.0
+    /// Which scopes this client syncs, as one string: if it changes (a
+    /// different user on the same database), the cursors start over.
+    fn scopes_key(tables: &[Scoped]) -> String {
+        let mut pairs: Vec<_> = tables
             .iter()
-            .map(|c| format!("{prefix}{}", quote(c)))
+            .map(|s| (s.table.table.name.clone(), s.scope.clone()))
             .collect();
-    format!("json_array({})", cols.join(", "))
-}
+        pairs.sort();
+        serde_json::to_string(&pairs).expect("strings serialize")
+    }
 
-fn triggers(t: &Table) -> String {
-    let name = &t.name;
-    let table = quote(name);
-    let dead = quote(&dead(t));
-    let lit = format!("'{}'", name.replace('\'', "''"));
-    let cols = t
-        .columns
-        .iter()
-        .map(|c| quote(&c.name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let old = t
-        .columns
-        .iter()
-        .map(|c| format!("OLD.{}", quote(&c.name)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let (new_pk, old_pk, pk) = (pk_json(t, "NEW."), pk_json(t, "OLD."), pk_json(t, ""));
-    let trigger = |event: &str| quote(&format!("_sync_{name}_{event}"));
-    let (ins, upd, del) = (trigger("ins"), trigger("upd"), trigger("del"));
-    let index = quote(&format!("_dead_{name}_v"));
-    let bump = "UPDATE _sync_clock SET v = v + 1";
-    let now = "(SELECT v FROM _sync_clock)";
+    /// The server we're synced with, if the cursors are for these scopes.
+    fn server(db: &Connection, key: &str) -> Result<Option<String>> {
+        Ok(match clock::get::<String>(db, "scopes")? {
+            Some(k) if k == key => clock::get(db, "server")?,
+            _ => None,
+        })
+    }
 
-    format!(
-        "CREATE TABLE IF NOT EXISTS {dead} ({cols}, _v INTEGER NOT NULL);
-         CREATE INDEX IF NOT EXISTS {index} ON {dead} (_v);
+    fn prepare(&self, cx: &Ctx, db: &Connection) -> Result<Sync> {
+        let tables = self.scoped(cx)?;
+        let server = Self::server(db, &Self::scopes_key(&tables))?;
+        let (since, acked) = match &server {
+            Some(_) => (
+                clock::get(db, "pulled")?.unwrap_or(0),
+                clock::get(db, "acked")?.unwrap_or(0),
+            ),
+            None => (0, 0),
+        };
+        Ok(Sync {
+            site: Some(clock::site(db)?),
+            push: Some(changes::collect(db, &tables, acked, server.as_deref())?),
+            server,
+            since: Some(since),
+        })
+    }
 
-         CREATE TRIGGER IF NOT EXISTS {ins} AFTER INSERT ON {table} BEGIN
-             {bump};
-             INSERT OR REPLACE INTO _sync_rows VALUES ({lit}, {new_pk}, {now});
-         END;
-
-         CREATE TRIGGER IF NOT EXISTS {upd} AFTER UPDATE ON {table} BEGIN
-             {bump};
-             INSERT INTO {dead} ({cols}, _v) VALUES ({old}, {now});
-             DELETE FROM _sync_rows WHERE _tbl = {lit} AND _pk = {old_pk};
-             INSERT OR REPLACE INTO _sync_rows VALUES ({lit}, {new_pk}, {now});
-         END;
-
-         CREATE TRIGGER IF NOT EXISTS {del} AFTER DELETE ON {table} BEGIN
-             {bump};
-             INSERT INTO {dead} ({cols}, _v) VALUES ({old}, {now});
-             DELETE FROM _sync_rows WHERE _tbl = {lit} AND _pk = {old_pk};
-         END;
-
-         -- Rows that predate the triggers.
-         {bump};
-         INSERT OR IGNORE INTO _sync_rows SELECT {lit}, {pk}, {now} FROM {table};"
-    )
+    /// Merge the pull and move the cursors. Replies can land out of order (two
+    /// syncs in flight): cursors only move forward.
+    fn apply(&self, cx: &Ctx, db: &Connection, out: Synced) -> Result<Vec<String>> {
+        let tables = self.scoped(cx)?;
+        let key = Self::scopes_key(&tables);
+        let mut merged = changes::apply(db, &tables, &out.pull, None)?;
+        if out.reset {
+            merged
+                .touched
+                .extend(changes::prune(db, &tables, &out.pull, out.acked)?);
+        }
+        let (pulled, acked) = match Self::server(db, &key)? {
+            Some(s) if s == out.site => (
+                clock::get::<i64>(db, "pulled")?
+                    .unwrap_or(0)
+                    .max(out.pull.until),
+                clock::get::<i64>(db, "acked")?.unwrap_or(0).max(out.acked),
+            ),
+            // First sync with this server (for these scopes): the push went
+            // from the start, and so did the pull.
+            None => (out.pull.until, out.acked),
+            // The server changed under us: it may lack our earlier changes.
+            Some(_) => (out.pull.until, 0),
+        };
+        clock::set(db, "server", &out.site)?;
+        clock::set(db, "scopes", &key)?;
+        clock::set(db, "pulled", pulled)?;
+        clock::set(db, "acked", acked)?;
+        Ok(merged.touched)
+    }
 }

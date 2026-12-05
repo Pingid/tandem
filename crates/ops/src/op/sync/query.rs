@@ -12,8 +12,7 @@
 //! once, or `store.live(...)` for a subscription. The query format is
 //! [`TableQuery`].
 //!
-//! TODO: writes (`insert` / `update`) need optimistic local changes that a
-//! pull can confirm or roll back; until then writes are mutations.
+//! Writes: [`SyncEngine::writes`].
 
 use crate::router::{Compile, Kind};
 use crate::{Bundle, Router, TableQuery};
@@ -35,14 +34,10 @@ impl SyncEngine {
         #[cfg_attr(not(feature = "ts"), allow(unused_mut))]
         move |mut router: Router| {
             let table = T::table_def();
-            assert!(
-                engine.tables().iter().any(|s| s.table.name == table.name),
-                "engine.queries::<{0}>(): bundle engine.sync::<{0}>() first",
-                std::any::type_name::<T>()
-            );
+            engine.assert_synced::<T>("queries");
 
             #[cfg(feature = "ts")]
-            router.ts.table_query(&table);
+            router.ts.table_query(&table, T::SCOPE);
 
             let compile: Compile = |_, args| TableQuery::plan(T::table_def(), args);
             router.add(

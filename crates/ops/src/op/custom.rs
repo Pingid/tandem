@@ -95,7 +95,7 @@ where
                 refetch,
             },
             move |cx, db, args| {
-                let tx = db.unchecked_transaction()?;
+                let tx = crate::sql::write_tx(db)?;
                 let out = handler(cx, &tx, serde_json::from_value(args)?)?;
                 tx.commit()?;
                 Ok(serde_json::to_value(out)?)

@@ -45,6 +45,8 @@ export type BackendEvent =
   | { type: "changed"; sub: number; rows: readonly unknown[] }
   /** A subscription's first rows (the cache): not a change, so not an event for the app. */
   | { type: "rows"; sub: number; rows: readonly unknown[] }
+  /** The backend was replaced (a new leader tab): subscribe again. */
+  | { type: "reset" }
   | Exclude<ClientEvent, { type: "changed" }>;
 
 /**
@@ -61,21 +63,26 @@ export interface Backend {
   dispose(): unknown;
 }
 
-/** A `Backend` around a `JsClient` in this thread. Never throws from the fire-and-forget methods. */
-export class Engine implements Backend {
+/**
+ * Drives a `JsClient` in this thread: the transport, the pump, background
+ * sync. Each Store talks to it through its own connection (`connect`), so one
+ * client can serve several (every tab's, in a shared worker setup), each with
+ * its own subscription ids and events.
+ */
+export class Engine {
   #client: ClientLike;
   #transport: Transport;
-  #emit: (e: BackendEvent) => void;
   #unsub: () => void;
-  /** Store sub id → client sub id, and back. */
-  #toClient = new Map<number, number>();
-  #toStore = new Map<number, number>();
-  #waiters = new Map<number, { resolve(v: unknown): void; reject(e: Error): void }>();
+  /** Client sub id → its connection and that connection's sub id. */
+  #subs = new Map<number, { conn: Connection; sub: number }>();
+  #waiters = new Map<number, { conn: Connection; resolve(v: unknown): void; reject(e: Error): void }>();
+  #conns = new Set<Connection>();
+  #timer: ReturnType<typeof setInterval>;
+  #online = () => this.refetch();
 
-  constructor(client: ClientLike, transport: Transport, emit: (e: BackendEvent) => void) {
+  constructor(client: ClientLike, transport: Transport) {
     this.#client = client;
     this.#transport = transport;
-    this.#emit = emit;
     this.#unsub = transport.sub((msg) => {
       try {
         this.#client.receive(msg);
@@ -84,36 +91,51 @@ export class Engine implements Backend {
       }
       this.#pump();
     });
+    // Background sync: local writes sync at once (the client sends it); this
+    // catches other devices' writes, and anything a lost connection held back.
+    this.#timer = setInterval(() => this.refetch(), 30_000);
+    globalThis.addEventListener?.("online", this.#online);
   }
 
-  subscribe(sub: number, op: string, args: unknown, local: boolean) {
+  /**
+   * A Backend for one Store. With `owner`, disposing it disposes the engine
+   * (a Store with its own client); otherwise it just drops its subscriptions.
+   */
+  connect(emit: (e: BackendEvent) => void, { owner = false } = {}): Backend {
+    const conn = new Connection(this, emit, owner);
+    this.#conns.add(conn);
+    return conn;
+  }
+
+  /** @internal */
+  _subscribe(conn: Connection, sub: number, op: string, args: unknown, local: boolean): number | undefined {
+    let id: number | undefined;
     try {
-      const id = local ? this.#client.watch(op, args) : this.#client.subscribe(op, args);
-      this.#toClient.set(sub, id);
-      this.#toStore.set(id, sub);
-      this.#emit({ type: "rows", sub, rows: this.#client.get(id) });
+      id = local ? this.#client.watch(op, args) : this.#client.subscribe(op, args);
+      this.#subs.set(id, { conn, sub });
+      conn.emit({ type: "rows", sub, rows: this.#client.get(id) });
     } catch (err) {
-      this.#emit({ type: "error", sub, message: message(err) });
+      conn.emit({ type: "error", sub, message: message(err) });
     }
     this.#pump();
+    return id;
   }
 
-  unsubscribe(sub: number) {
-    const id = this.#toClient.get(sub);
-    if (id === undefined) return;
+  /** @internal */
+  _unsubscribe(id: number) {
     this.#client.unsubscribe(id);
-    this.#toClient.delete(sub);
-    this.#toStore.delete(id);
+    this.#subs.delete(id);
   }
 
-  call(op: string, args: unknown): Promise<unknown> {
+  /** @internal */
+  _call(conn: Connection, op: string, args: unknown): Promise<unknown> {
     let req: number;
     try {
       req = this.#client.call(op, args);
     } catch (err) {
       return Promise.reject(err);
     }
-    const done = new Promise((resolve, reject) => this.#waiters.set(req, { resolve, reject }));
+    const done = new Promise((resolve, reject) => this.#waiters.set(req, { conn, resolve, reject }));
     this.#pump();
     return done;
   }
@@ -126,18 +148,37 @@ export class Engine implements Backend {
     try {
       this.#client.refetchAll();
     } catch (err) {
-      this.#emit({ type: "failed", op: "refetch", message: message(err) });
+      this.#broadcast({ type: "failed", op: "refetch", message: message(err) });
     }
     this.#pump();
   }
 
-  dispose() {
-    this.#unsub();
-    for (const w of this.#waiters.values()) w.reject(new Error("tandem: store disposed"));
-    this.#waiters.clear();
+  /** @internal A connection went away: its calls fail, it hears nothing more. */
+  _drop(conn: Connection) {
+    this.#conns.delete(conn);
+    for (const [req, w] of this.#waiters) {
+      if (w.conn !== conn) continue;
+      w.reject(new Error("tandem: store disposed"));
+      this.#waiters.delete(req);
+    }
   }
 
-  // Send everything queued, then report what changed.
+  #disposed = false;
+
+  dispose() {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    clearInterval(this.#timer);
+    globalThis.removeEventListener?.("online", this.#online);
+    this.#unsub();
+    for (const conn of [...this.#conns]) conn.dispose();
+  }
+
+  #broadcast(e: BackendEvent) {
+    for (const conn of this.#conns) conn.emit(e);
+  }
+
+  // Send everything queued, then report what changed, to whom it concerns.
   #pump() {
     for (let msg; (msg = this.#client.pollOutgoing()) !== undefined; ) this.#transport.send(msg);
     for (let ev; (ev = this.#client.pollEvent()) !== undefined; ) {
@@ -145,16 +186,68 @@ export class Engine implements Backend {
         const outcome = this.#client.take(ev.req);
         const waiter = this.#waiters.get(ev.req);
         this.#waiters.delete(ev.req);
-        if (waiter && outcome) "ok" in outcome ? waiter.resolve(outcome.ok) : waiter.reject(new Error(outcome.error));
-        this.#emit(ev);
+        if (!waiter) continue; // a background call (sync): nobody to tell
+        if (outcome) "ok" in outcome ? waiter.resolve(outcome.ok) : waiter.reject(new Error(outcome.error));
+        waiter.conn.emit(ev);
       } else if (ev.type === "changed" || ev.type === "error") {
-        const sub = this.#toStore.get(ev.sub);
-        if (sub === undefined) continue; // unsubscribed meanwhile
-        this.#emit(ev.type === "changed" ? { type: "changed", sub, rows: this.#client.get(ev.sub) } : { ...ev, sub });
+        const owner = this.#subs.get(ev.sub);
+        if (!owner) continue; // unsubscribed meanwhile
+        owner.conn.emit(
+          ev.type === "changed"
+            ? { type: "changed", sub: owner.sub, rows: this.#client.get(ev.sub) }
+            : { ...ev, sub: owner.sub },
+        );
       } else {
-        this.#emit(ev);
+        this.#broadcast(ev);
       }
     }
+  }
+}
+
+/** One Store's view of an Engine. Never throws from the fire-and-forget methods. */
+class Connection implements Backend {
+  #engine: Engine;
+  #owner: boolean;
+  /** This Store's sub id → client sub id. */
+  #subs = new Map<number, number>();
+  emit: (e: BackendEvent) => void;
+
+  constructor(engine: Engine, emit: (e: BackendEvent) => void, owner: boolean) {
+    this.#engine = engine;
+    this.emit = emit;
+    this.#owner = owner;
+  }
+
+  subscribe(sub: number, op: string, args: unknown, local: boolean) {
+    this.unsubscribe(sub); // a re-subscribe (after a reset) replaces it
+    const id = this.#engine._subscribe(this, sub, op, args, local);
+    if (id !== undefined) this.#subs.set(sub, id);
+  }
+
+  unsubscribe(sub: number) {
+    const id = this.#subs.get(sub);
+    if (id === undefined) return;
+    this.#subs.delete(sub);
+    this.#engine._unsubscribe(id);
+  }
+
+  call(op: string, args: unknown): Promise<unknown> {
+    return this.#engine._call(this, op, args);
+  }
+
+  queryLocal(op: string, args: unknown): unknown {
+    return this.#engine.queryLocal(op, args);
+  }
+
+  refetch() {
+    this.#engine.refetch();
+  }
+
+  dispose() {
+    for (const sub of [...this.#subs.keys()]) this.unsubscribe(sub);
+    this.#engine._drop(this);
+    this.emit = () => {};
+    if (this.#owner) this.#engine.dispose();
   }
 }
 
@@ -172,6 +265,55 @@ export function httpTransport(url: string, headers: Record<string, string> = {})
         .then(async (res) => (res.ok ? res.text() : Promise.reject(new Error(`${res.status} ${await res.text()}`))))
         .then(deliver, (err) => deliver(JSON.stringify({ type: "error", id, message: message(err) })));
     },
+    sub(cb) {
+      subs.add(cb);
+      return () => void subs.delete(cb);
+    },
+  };
+}
+
+/**
+ * Requests and replies over one WebSocket, plus the server's `changed` pushes
+ * (sync now). Reconnects after a drop (every `retryMs`); meanwhile sends wait
+ * in a queue, and requests the dropped socket never answered fail with an
+ * `error` reply (the client retries what matters, like sync, on its own).
+ * Every (re)connect tells the client to sync: it may have missed pushes.
+ */
+export function webSocketTransport(url: string | URL, { retryMs = 1000 } = {}): Transport {
+  const subs = new Set<(msg: string) => void>();
+  const deliver = (msg: string) => subs.forEach((cb) => cb(msg));
+  const href = new URL(url, globalThis.location?.href);
+  href.protocol = href.protocol.replace(/^http/, "ws");
+  const queue: string[] = [];
+  const unanswered = new Set<number>();
+  let socket: WebSocket | undefined;
+
+  const send = (msg: string) => {
+    if (socket?.readyState !== WebSocket.OPEN) return void queue.push(msg);
+    unanswered.add(JSON.parse(msg).id);
+    socket.send(msg);
+  };
+  const open = () => {
+    const ws = (socket = new WebSocket(href));
+    ws.onopen = () => {
+      for (const msg of queue.splice(0)) send(msg);
+      deliver(JSON.stringify({ type: "changed" }));
+    };
+    ws.onmessage = (e) => {
+      const msg = String(e.data);
+      const { id } = JSON.parse(msg);
+      if (id !== undefined) unanswered.delete(id);
+      deliver(msg);
+    };
+    ws.onclose = () => {
+      for (const id of unanswered) deliver(JSON.stringify({ type: "error", id, message: "connection lost" }));
+      unanswered.clear();
+      if (socket === ws) setTimeout(open, retryMs);
+    };
+  };
+  open();
+  return {
+    send,
     sub(cb) {
       subs.add(cb);
       return () => void subs.delete(cb);

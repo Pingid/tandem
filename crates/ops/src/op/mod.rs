@@ -14,8 +14,8 @@ pub use collection::{Collection, collection};
 mod custom;
 pub use custom::Custom;
 
-mod sync;
-pub use sync::{SyncEngine, SyncTable, query_op};
+pub(crate) mod sync;
+pub use sync::{Change, ChangeSet, Sync, SyncEngine, SyncTable, Synced, query_op, write_op};
 
 /// Anything callable by name. The args struct *is* the op.
 pub trait Op: Serialize + DeserializeOwned + 'static {

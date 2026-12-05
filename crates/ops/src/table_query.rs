@@ -83,7 +83,14 @@ impl TableQuery {
     }
 }
 
-fn column<'t>(t: &'t Table, name: &str) -> Result<&'t Column> {
+/// A where object (`TableQuery`'s `where`) as a [`Filter`] on `table`.
+pub fn where_filter(table: &Table, w: &Map<String, Json>) -> Result<Filter> {
+    let mut params = vec![];
+    let sql = where_(table, w, &mut params)?;
+    Ok(Filter { sql, params })
+}
+
+pub(crate) fn column<'t>(t: &'t Table, name: &str) -> Result<&'t Column> {
     t.col(name)
         .ok_or_else(|| anyhow!("{:?} has no column {name:?}", t.name))
 }

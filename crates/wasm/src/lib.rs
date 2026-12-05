@@ -7,7 +7,8 @@
 //! pub async fn open(user: String) -> Result<JsClient, JsError> {
 //!     let db = tandem::wasm::opfs(&format!("app-{user}")).await?;
 //!     app::migrate(&db).map_err(tandem::wasm::js_err)?;
-//!     Ok(JsClient::new(Client::new(Ctx::new().with(app::User(user)), db, app::ops())))
+//!     let client = Client::new(Ctx::new().with(app::User(user)), db, app::ops()).map_err(js_err)?;
+//!     Ok(JsClient::new(client)) // `Client::new` installs sync's triggers
 //! }
 //! ```
 //!

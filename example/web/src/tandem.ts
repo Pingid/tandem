@@ -3,9 +3,12 @@
 
 import { createSignal, onCleanup, type Accessor } from "solid-js";
 import type { Ops } from "../tandem/ops.gen.ts";
-import { useCollection as collection, useQuery as query } from "../tandem/solid.ts";
 import {
-  connect as connectWorker,
+  useCollection as collection,
+  useQuery as query,
+} from "../tandem/solid.ts";
+import {
+  connectShared,
   type CollectionName,
   type Row,
   type Selected,
@@ -21,13 +24,24 @@ export type Collection = CollectionName<Ops>;
 export type MediaRow = TableRow<Ops, "media">;
 
 let store: Store<Ops> | undefined;
+let me = "";
 
-/** Start `user`'s client in a worker (./worker.ts); it reaches the server via Vite's `/rpc` proxy. */
+/** Who `connect` signed in as. */
+export const currentUser = () => me;
+
+/**
+ * Join `user`'s client: one worker (./worker.ts) for all this user's tabs,
+ * started by whichever tab leads. It reaches the server over Vite's `/ws` proxy.
+ */
 export async function connect(user: string): Promise<Store<Ops>> {
-  const worker = new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
-  store = await connectWorker<Ops, Params>(worker, { user });
+  me = user;
+  store = await connectShared<Ops, Params>({
+    name: `media-${user}`,
+    worker: () => new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }),
+    params: { user },
+  });
   store.onEvent = (ev) => say(JSON.stringify(ev));
-  void store.call("sync.pull", {}).then(logPull);
+  void store.call("sync", {}).then(logSync);
   return store;
 }
 
@@ -56,16 +70,16 @@ export function useMediaQuery<const S extends keyof MediaRow = keyof MediaRow>(
   return query(useStore(), "media", q);
 }
 
-/** Ask the server for changes to synced tables, and log what came back. */
+/** Sync now (it also runs after every local write, and every 30 s), and log it. */
 export function pull() {
-  return useStore().call("sync.pull", {}).then(logPull);
+  return useStore().call("sync", {}).then(logSync);
 }
 
-function logPull(p: Ops["calls"]["sync.pull"]["output"]) {
-  const tables = Object.entries(p.tables).map(
-    ([t, c]) => `${t}: ${c!.rows.length} rows, ${c!.removed.length} removed`,
+function logSync(s: Ops["calls"]["sync"]["output"]) {
+  const refused = s.rejected ? `, ${s.rejected} rows refused` : "";
+  say(
+    `sync → pushed ${s.applied} cells${refused}; pulled ${s.pull.changes.length} cells @${s.pull.until}`,
   );
-  say(`pull @${p.cursor}${p.reset ? " (reset)" : ""} → ${tables.join("; ") || "no changes"}`);
 }
 
 // ---- event log ----------------------------------------------------------------

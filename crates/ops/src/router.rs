@@ -31,6 +31,9 @@ pub(crate) enum Kind {
     /// Runs only against the client's cache, from untrusted args: a table
     /// query. `dispatch` refuses it; the client can also watch it.
     Local(Compile),
+    /// A write to the client's cache from untrusted args (a table write);
+    /// the table it writes. `dispatch` refuses it; the client runs it in place.
+    LocalWrite(String),
     Custom {
         prepare: Option<Prepare>,
         apply: Option<Apply>,
@@ -96,9 +99,15 @@ impl Router {
         self
     }
 
-    /// Run every bundle's server-side setup. After the app's own migrations.
+    /// Run every bundle's setup (sync's tables and triggers), in one
+    /// transaction: other connections never see half of it (say, a trigger
+    /// dropped and not yet recreated, missing their writes). After the app's
+    /// own migrations.
     pub fn install(&self, db: &Connection) -> Result<()> {
-        self.installs.iter().try_for_each(|f| f(db))
+        let tx = crate::sql::write_tx(db)?;
+        self.installs.iter().try_for_each(|f| f(&tx))?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Every op's types plus an `Ops` map, as one TS module.
@@ -111,7 +120,7 @@ impl Router {
     pub fn dispatch(&self, cx: &Ctx, db: &Connection, msg: ClientMsg) -> ServerMsg {
         let id = msg.id;
         if let Ok((_, e)) = self.entry(&msg.op)
-            && matches!(e.kind, Kind::Local(_))
+            && matches!(e.kind, Kind::Local(_) | Kind::LocalWrite(_))
         {
             return ServerMsg::Error {
                 id,

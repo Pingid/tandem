@@ -10,6 +10,7 @@ pub mod op;
 mod router;
 pub mod sql;
 pub mod table_query;
+pub mod table_write;
 pub mod ts;
 pub mod wire;
 
@@ -18,10 +19,14 @@ pub use ctx::Ctx;
 pub use router::{Bundle, Router};
 pub use sql::{Filter, Plan};
 pub use table_query::TableQuery;
+pub use table_write::{TableWrite, Written};
 
 pub type Result<T> = anyhow::Result<T>;
 
 /// Re-exported so apps use the exact version ops are written against.
 pub use rusqlite;
+
+/// Re-exported for the errors ops return (`anyhow::ensure!` in a `validate`).
+pub use anyhow;
 
 // The example app (shared ops crate, server, tests) lives in `tandem/example`.

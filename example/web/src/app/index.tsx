@@ -1,5 +1,15 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
-import { log, pull, say, useCollection, useMediaQuery, useStore, type Collection, type MediaRow } from "../tandem";
+import {
+  currentUser,
+  log,
+  pull,
+  say,
+  useCollection,
+  useMediaQuery,
+  useStore,
+  type Collection,
+  type MediaRow,
+} from "../tandem";
 import type { TableQuery } from "../../tandem/store.ts";
 
 const users = ["alice", "bob"];
@@ -115,8 +125,8 @@ const MediaPanel = (props: { title: string; op: Collection; removable?: boolean;
 const QueryPanel = () => {
   const [search, setSearch] = createSignal("");
   const [kind, setKind] = createSignal<"any" | "0" | "1">("any");
-  const query = (): TableQuery<MediaRow, "title" | "kind"> => ({
-    select: ["title", "kind"],
+  const query = (): TableQuery<MediaRow, "id" | "title" | "kind"> => ({
+    select: ["id", "title", "kind"],
     where: {
       ...(kind() === "any" ? {} : { kind: Number(kind()) }),
       ...(search() ? { title: { like: `%${search()}%` } } : {}),
@@ -124,8 +134,39 @@ const QueryPanel = () => {
     orderBy: { title: "asc" },
   });
 
+  const store = useStore();
+  const [title, setTitle] = createSignal("");
+  // Table writes land on the cache at once; the server confirms or refuses.
+  const insert = async (as: string) => {
+    // `user_id` could be left out: the client fills in its own scope.
+    const row = { id: crypto.randomUUID(), user_id: as, kind: 0, title: title() || "Untitled" };
+    setTitle("");
+    try {
+      const [stored] = await store.insert("media", row);
+      say(`insert confirmed: ${stored!.title}`);
+    } catch (err) {
+      say(`insert refused: ${(err as Error).message}`);
+    }
+  };
+  // `validate` runs on the client too, so this fails before anything is sent.
+  const insertBlank = () =>
+    store.insert("media", { id: crypto.randomUUID(), kind: 0, title: " " }).catch((e) => say(`insert refused: ${e.message}`));
+
   return (
-    <Panel title="Live query (media.query)" note="local, typed, re-run on pull">
+    <Panel title="Live query (media.query) + writes (media.write)" note="local writes, synced in the background">
+      <div class="mb-2 flex flex-wrap gap-2">
+        <input
+          placeholder="New title…"
+          value={title()}
+          onInput={(e) => setTitle(e.currentTarget.value)}
+          class="min-w-0 flex-1 rounded-md border border-zinc-300 bg-transparent px-3 py-1.5 dark:border-zinc-700"
+        />
+        <Button onClick={() => void insert(currentUser())}>Insert</Button>
+        <Button onClick={() => void insert(currentUser() === "bob" ? "alice" : "bob")}>
+          Insert as {currentUser() === "bob" ? "alice" : "bob"} (refused)
+        </Button>
+        <Button onClick={() => void insertBlank()}>Insert blank (invalid)</Button>
+      </div>
       <div class="mb-2 flex flex-wrap gap-2">
         <input
           placeholder="Title contains…"
@@ -150,14 +191,29 @@ const QueryPanel = () => {
   );
 };
 
-const QueryRows = (props: { q: TableQuery<MediaRow, "title" | "kind"> }) => {
+const QueryRows = (props: { q: TableQuery<MediaRow, "id" | "title" | "kind"> }) => {
+  const store = useStore();
   const rows = useMediaQuery(props.q);
+  const flip = (m: { id: string; kind: number }) =>
+    store.update("media", { where: { id: m.id }, set: { kind: m.kind ? 0 : 1 } }).catch((e) => say(`update: ${e.message}`));
+  const remove = (id: string) =>
+    store.delete("media", { where: { id } }).then((n) => say(`deleted ${n}`), (e) => say(`delete: ${e.message}`));
   return (
     <ul class="-mx-2">
       <For each={rows()} fallback={<li class="px-2 py-1 text-zinc-400">no matches</li>}>
         {(m) => (
-          <li class="px-2 py-1">
-            {m.title} <span class="text-zinc-400">{m.kind ? "show" : "movie"}</span>
+          <li class="flex items-center justify-between rounded px-2 py-1 hover:bg-zinc-100 dark:hover:bg-zinc-800/60">
+            <span>
+              {m.title} <span class="text-zinc-400">{m.kind ? "show" : "movie"}</span>
+            </span>
+            <span class="flex gap-1">
+              <button class="rounded px-2 text-zinc-400 hover:bg-zinc-200 dark:hover:bg-zinc-700" title="Flip kind (update)" onClick={() => void flip(m)}>
+                ⇄
+              </button>
+              <button class="rounded px-2 text-zinc-400 hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-950" title="Delete" onClick={() => void remove(m.id)}>
+                ×
+              </button>
+            </span>
           </li>
         )}
       </For>

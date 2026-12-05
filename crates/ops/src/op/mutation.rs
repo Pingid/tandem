@@ -22,7 +22,7 @@ where
         router.ts.call::<M, M::Output>(M::NAME, true);
         router.add(M::NAME, Kind::Mutation, |cx, db, args| {
             let m: M = serde_json::from_value(args)?;
-            let tx = db.unchecked_transaction()?;
+            let tx = crate::sql::write_tx(db)?;
             let out = m.apply(cx, &tx)?;
             tx.commit()?;
             // TODO: also return the rows/tables touched so clients refetch less.

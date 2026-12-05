@@ -70,20 +70,55 @@ while let Some(ev) = client.poll_event() { /* Changed(sub), Done(req), ... */ }
 
 ## Sync a table
 
+Local-first: every client holds its rows in its own SQLite and writes them
+directly; the server holds everyone's. Triggers record each changed column with a
+hybrid logical clock, whatever made the write (a tandem op, `store.update`, raw
+SQL), and sync swaps the changed cells both ways in one round trip, merging per
+column: last writer wins. Concurrent edits to different columns both survive;
+a delete beats concurrent edits; every replica ends up with the same rows.
+
 ```rust
-use tandem::sync::{SyncEngine, SyncTable};
+use tandem::op::{SyncEngine, SyncTable};
 
 impl SyncTable for Media {
-    fn scope(cx: &Ctx) -> Result<Filter> {
-        let User(id) = cx.require()?;
-        Ok(Filter::new("user_id = ?", [id.clone()]))
+    const SCOPE: &'static str = "user_id"; // each row belongs to one user
+
+    fn scope(cx: &Ctx) -> Result<String> {
+        let User(id) = cx.require()?;      // from auth, on the server
+        Ok(id.clone())
     }
+
+    // Optional: runs on the client for table writes, and on the server for every
+    // pushed row. A refused row is answered with the server's version.
+    fn validate(_: &Ctx, row: &RawRow) -> Result<()> { Ok(()) }
 }
 
 let engine = SyncEngine::new();
-let ops = Router::new().bundle(engine.sync::<Media>());
-// Clients pull changes with `sync.pull`, which also runs after every mutation.
+let ops = Router::new().bundle(engine.sync::<Media>()); // the op "sync"
+ops.install(&db)?; // on the server's db and each client's (`Client::new` does it)
 ```
+
+A client syncs after each table write, on `refetch_all` (after mutations, on
+reconnect), when the network comes back, every 30 s, and when the server says
+`changed`. Unsynced changes are just clock rows past the server's cursor, so they
+survive a reload (OPFS).
+
+**Pushes.** Over a WebSocket (`webSocketTransport` in JS), the server can tell a
+user's other connections to sync now. Around each request:
+
+```rust
+let before = SyncEngine::version(&db)?;
+let reply = ops.dispatch(&cx, &db, msg);
+for scope in SyncEngine::changed_scopes(&db, before)? {
+    // send `ServerMsg::Changed` to that scope's other sockets
+}
+```
+
+**Compaction.** Deleted rows leave clocks behind. `engine.compact(&db, max_age_ms)`
+forgets those older than `max_age_ms` (run it now and then on the server, say
+daily with 30 days). A client that hasn't synced since then gets a full resync on
+its next sync and drops the rows deleted meanwhile, keeping its own unsynced
+changes.
 
 ### Query a synced table
 
@@ -113,6 +148,27 @@ const live = store.live("media", { where: { kind: 0 } }); // a Sub, re-run by ev
 Operators: `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `notIn`, `like`, `isNull`,
 combined with `AND` / `OR` / `NOT`. The server refuses these ops: the query is
 compiled (columns checked, values bound) and run only against the client's cache.
+
+### Write to a synced table
+
+Any write to the client's SQLite syncs. From JS, typed writes come with:
+
+```rust
+let ops = Router::new()
+    .bundle(engine.sync::<Media>())
+    .bundle(engine.writes::<Media>()); // the local op "media.write"
+```
+
+```ts
+await store.insert("media", { id, kind: 0, title: "Alien" });            // user_id: filled in
+await store.upsert("media", { id, title: "Aliens" });                     // existing row: key + changes
+await store.update("media", { where: { kind: 0 }, set: { title: "?" } }); // not the key or scope
+await store.delete("media", { where: { id } });
+```
+
+They run on the client's SQLite: every query and collection on the table updates
+at once, and a sync follows. They touch only the client's scope, and run
+`validate`, so a bad write fails before anything is sent.
 
 ## From JS
 
@@ -149,6 +205,20 @@ serve(async ({ user }: { user: string }) => {
 });
 ```
 
+**Several tabs, one database.** Only one context can own an OPFS database, so
+`connectShared` elects a leader tab (Web Locks); it runs the worker, and every
+tab's Store talks to that worker over a BroadcastChannel. Writes in one tab show
+in the others at once. When the leader closes, another tab takes over and the
+Stores subscribe again by themselves.
+
+```ts
+const store = await connectShared<Ops>({
+  name: `media-${user}`, // one database (and one worker) per name
+  worker: () => new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }),
+  params: { user },
+});
+```
+
 With the Solid adapter: `const movies = useCollection(store, "media.my_movies", {})`.
 `rpc.ts` is a small typed RPC (`expose` / `connect`) that also suits the app's own workers.
 
@@ -174,5 +244,6 @@ just ts-check
 ```
 
 Open <http://localhost:5181/?user=alice> (or `?user=bob`): its client runs in a Worker
-and persists in OPFS. The server also serves a no-bundler version, client in the page,
+shared by all the user's tabs, persists in OPFS, and talks to the server over a
+WebSocket. Open a second tab to watch writes cross between them. The server also serves a no-bundler version, client in the page,
 at <http://localhost:3001/example/web/wasm/?user=alice>.

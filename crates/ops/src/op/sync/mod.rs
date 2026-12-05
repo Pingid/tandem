@@ -1,40 +1,73 @@
-//! Table sync on top of `tandem`'s ops: the server records every change with
-//! triggers, the client pulls what changed since its cursor.
+//! Local-first table sync, after sqlite_sync: every replica (each client's
+//! SQLite and the server's) holds the rows and writes them directly; sync
+//! exchanges the changed cells and merges them per column, last writer wins.
 //!
 //! ```ignore
+//! impl SyncTable for Media {
+//!     const SCOPE: &'static str = "user_id";
+//!     fn scope(cx: &Ctx) -> Result<String> { Ok(cx.require::<User>()?.0.clone()) }
+//! }
+//!
 //! let engine = SyncEngine::new();
-//! let ops = Router::new().bundle(engine.sync::<Media>());
-//! ops.install(&server_db)?;  // server only: clock, tombstones, triggers
-//! sync::pull(&mut client)?;  // or `client.refetch_all()`, which every mutation does
+//! let ops = Router::new()
+//!     .bundle(engine.sync::<Media>())     // the op "sync": push + pull
+//!     .bundle(engine.queries::<Media>())  // "media.query": typed reads, local
+//!     .bundle(engine.writes::<Media>());  // "media.write": typed writes, local
+//! ops.install(&db)?; // both sides: clock tables and triggers
 //! ```
 //!
-//! Server tables (made by `install`):
-//! - `_sync_clock(epoch, v)`: one counter for every synced table, so a pull is
-//!   one cursor and one consistent snapshot. `epoch` changes if the db is
-//!   recreated, which tells clients to start over.
-//! - `_sync_rows(_tbl, _pk, _v)`: the version each live row last changed at.
-//! - `_dead_<table>`: old images of deleted and updated rows, same columns as
-//!   the table. The scope filter runs on them as it does on live rows, so a
-//!   client only learns about removals of rows it was allowed to see, and a row
-//!   that moves out of its scope (an update) arrives as a removal.
+//! - **Any write syncs.** Triggers stamp every changed column with a hybrid
+//!   logical clock ([`clock`]), whatever made the write: a tandem op, a
+//!   `store.update` from JS, raw SQL.
+//! - **One round trip.** The client pushes its changes since the server last
+//!   acknowledged it and pulls the server's since its cursor, in one `sync`
+//!   call. It runs on `refetch_all` (after mutations, on reconnect), and after
+//!   every local write through `"<table>.write"`.
+//! - **Merging is per cell** ([`changes`]): concurrent edits to different
+//!   columns both survive, and every replica ends with the same rows whatever
+//!   order changes arrive in. Deletes are real deletes, racing edits by clock.
+//! - **The server checks pushes.** A row must be in the user's scope and pass
+//!   [`SyncTable::validate`]. A refused row is answered with the server's own
+//!   version, re-stamped, so the client converges instead of retrying.
+//! - **Scope is a column**: each row belongs to one scope (usually its owner),
+//!   which never changes. A client syncs the rows of its scope only.
 //!
-//! TODO: compact `_dead_*` (drop rows older than a horizon; clients behind it reset).
-//! TODO: page large pulls; push (`ServerMsg::Notify`) instead of polling.
-//! TODO: index-friendly change lookup (join from `_sync_rows` instead of `IN`).
+//! TODO: push `changed` notifications (WebSocket) instead of polling.
+//! TODO: compact clocks of long-deleted rows.
 
 use tandem_schema::TableDef;
 
-use crate::{Ctx, Filter, Result};
+use crate::sql::RawRow;
+use crate::{Ctx, Result};
+
+pub(crate) mod changes;
+pub(crate) mod clock;
 
 mod engine;
 pub use engine::*;
 
+pub use changes::{Change, ChangeSet};
+
 mod query;
 pub use query::query_op;
 
+mod write;
+pub use write::write_op;
+
 /// A table the engine syncs. Implemented by the app, once per table.
 pub trait SyncTable: TableDef + 'static {
-    /// Which rows `cx` may see. Plain column predicates only: it also runs on
-    /// the tombstone table, which has the same columns and nothing else.
-    fn scope(cx: &Ctx) -> Result<Filter>;
+    /// The column holding each row's scope: who it belongs to (a user id,
+    /// say). Set when the row is created; never changes.
+    const SCOPE: &'static str;
+
+    /// Whose rows `cx` syncs. On the server `cx` comes from authentication,
+    /// so a client can't name another scope.
+    fn scope(cx: &Ctx) -> Result<String>;
+
+    /// A row as a write would leave it: refuse it with an error. Runs on the
+    /// client for `"<table>.write"` (fast feedback) and on the server for every
+    /// pushed row (the check that counts). Default: accept.
+    fn validate(_cx: &Ctx, _row: &RawRow) -> Result<()> {
+        Ok(())
+    }
 }

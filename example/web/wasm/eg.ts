@@ -36,7 +36,7 @@ const removed: boolean = await store.call("media.remove", { id: "nope" });
 console.log("remove unknown →", removed);
 
 // Table queries: typed by the generated row, run against the synced cache.
-await store.call("sync.pull", {});
+await store.call("sync", {});
 const shows = await store.query("media", {
   select: ["title", "kind"],
   where: { kind: { in: [0, 1] }, title: { like: "%e%" } },
@@ -45,6 +45,20 @@ const shows = await store.query("media", {
 });
 const _narrowed: { title: string; kind: number }[] = shows;
 console.log("table query", shows);
+
+// Table writes: on the cache at once, then checked by the server.
+const id = crypto.randomUUID();
+const [inserted] = await store.insert("media", { id, user_id: "alice", kind: 1, title: "Written" });
+const [updated] = await store.update("media", { where: { id }, set: { title: "Rewritten" } });
+await store.upsert("media", { id, title: "Upserted" });
+const local = await store.query("media", { select: ["title"], where: { id } });
+const gone = await store.delete("media", { where: { id } });
+console.log("writes", inserted!.title, updated!.title, local[0]!.title, "deleted", gone);
+try {
+  await store.insert("media", { id: crypto.randomUUID(), user_id: "bob", kind: 0, title: "Not mine" });
+} catch (e) {
+  console.log("refused:", (e as Error).message);
+}
 
 store.dispose();
 
@@ -68,6 +82,16 @@ function _typeErrors(s: Store<Ops>) {
   s.query("media", { where: { title: 3 } });
   // @ts-expect-error: not a direction
   s.query("media", { orderBy: { title: "up" } });
+  // @ts-expect-error: insert needs every column without a default
+  s.insert("media", { id: "x", title: "t" });
+  // @ts-expect-error: can't set the primary key
+  s.update("media", { where: {}, set: { id: "y" } });
+  // @ts-expect-error: no such column to set
+  s.update("media", { where: {}, set: { name: "y" } });
+  // @ts-expect-error: an upsert row needs its key
+  s.upsert("media", { title: "t" });
+  // @ts-expect-error: delete needs a where
+  s.delete("media", {});
   void (async () => {
     const [m] = await s.query("media", { select: ["title"] });
     // @ts-expect-error: not selected
