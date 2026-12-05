@@ -636,3 +636,71 @@ fn syncs_wait_for_other_writers() {
         let _ = std::fs::remove_file(format!("{}{ext}", path.display()));
     }
 }
+
+#[test]
+fn status_counts_unsynced_changes() {
+    let mut w = World::new(&["ann"]);
+    let status = |w: &World| {
+        w.clients[0]
+            .1
+            .query_local_raw("sync.status", json!({}))
+            .unwrap()
+    };
+    assert_eq!(status(&w), json!({ "unsynced": 0, "synced": false }));
+    w.write(0, json!({ "insert": [{ "id": "n1", "body": "x" }] }));
+    w.offline(0);
+    assert_eq!(
+        status(&w)["unsynced"],
+        3,
+        "the row, body and done (key and scope aren't cells)"
+    );
+    w.sync(0);
+    assert_eq!(status(&w), json!({ "unsynced": 0, "synced": true }));
+}
+
+/// A row type for a collection over `notes`.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Note {
+    id: String,
+    owner: String,
+    body: String,
+    done: bool,
+}
+
+impl TableDef for Note {
+    fn table_def() -> Table {
+        Notes::table_def()
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MyNotes {}
+
+impl tandem_ops::op::Op for MyNotes {
+    const NAME: &'static str = "notes.mine";
+    type Output = Vec<Note>;
+}
+
+impl tandem_ops::op::Collection for MyNotes {
+    type Row = Note;
+    fn filter(&self, cx: &Ctx) -> Result<tandem_ops::Filter> {
+        let Owner(o) = cx.require()?;
+        Ok(tandem_ops::Filter::new("owner = ?", [o.clone()]))
+    }
+}
+
+/// A collection fetch racing a sync used to delete local writes the server
+/// hadn't merged yet (and the server never echoes them back). Collections over
+/// a synced table now just read the cache.
+#[test]
+fn collections_over_synced_tables_never_clobber_local_writes() {
+    let mut w = World::new(&["ann"]);
+    w.write(0, json!({ "insert": [{ "id": "n1", "body": "local" }] }));
+    w.offline(0);
+    let sub = w.c(0).subscribe(&MyNotes {}).unwrap();
+    assert!(w.c(0).poll_outgoing().is_none(), "no fetch: sync owns the table");
+    assert_eq!(w.c(0).get(&sub).len(), 1);
+    w.sync(0);
+    assert_eq!(w.notes(0), json!([note("n1", "ann", "local", false)]));
+    assert_eq!(rows(&w.server), json!([note("n1", "ann", "local", false)]));
+}

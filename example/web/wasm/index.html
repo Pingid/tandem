@@ -47,25 +47,25 @@
   <script type="module">
     import init, { open } from "./pkg/tandem_example_wasm.js";
     // tandem.js: web/tandem/store.ts as plain JS, bundled by build.sh.
-    import { Store, httpTransport } from "./tandem.js";
+    import { local, httpTransport } from "./tandem.js";
 
     await init();
     const user = new URLSearchParams(location.search).get("user") ?? "alice";
     document.getElementById("who").textContent = `as ${user}`;
 
-    const store = new Store(await open(user, { persist: false }), httpTransport("/rpc", { "x-user": user }));
+    const db = local(await open(user, { persist: false }), httpTransport("/rpc", { "x-user": user }));
     const t0 = performance.now();
     const log = (line) => {
       const el = document.getElementById("log");
       el.textContent = `${((performance.now() - t0) / 1000).toFixed(2)}s  ${line}\n` + el.textContent;
     };
-    store.onEvent = (ev) => log(JSON.stringify(ev));
+    db.onEvent = (ev) => log(JSON.stringify(ev));
 
     // A view = a subscription + a render on change.
     function view(op, listId, countId, withRemove) {
-      const sub = store.subscribe(op, {});
+      const live = db.collection(op, {});
       const render = () => {
-        const rows = store.get(sub);
+        const rows = live.rows;
         const ul = document.getElementById(listId);
         ul.replaceChildren(...rows.map((r) => {
           const li = document.createElement("li");
@@ -73,18 +73,18 @@
           if (withRemove) {
             const b = document.createElement("button");
             b.textContent = "×";
-            b.onclick = () => store.call("media.remove", { id: r.id });
+            b.onclick = () => db.call("media.remove", { id: r.id });
             li.append(b);
           }
           return li;
         }));
         ul.classList.remove("flash"); void ul.offsetWidth; ul.classList.add("flash");
-        document.getElementById(countId).textContent = `${rows.length} rows · sub ${sub}`;
+        document.getElementById(countId).textContent = `${rows.length} rows`;
       };
-      const stop = store.listen(sub, render);
+      live.listen(render);
       render(); // cached rows, synchronously
-      log(`subscribe ${op} → sub ${sub}, ${store.get(sub).length} cached rows`);
-      return () => { stop(); store.unsubscribe(sub); };
+      log(`collection ${op}: ${live.rows.length} cached rows`);
+      return () => live.close();
     }
 
     let closeMovies = view("media.my_movies", "movies", "movies-n", false);
@@ -101,16 +101,16 @@
         e.target.textContent = "Hide “My movies”";
       }
     };
-    document.getElementById("refetch").onclick = () => store.refetch();
+    document.getElementById("refetch").onclick = () => db.sync();
     document.getElementById("local").onclick = async () =>
-      log(`query_local → ${JSON.stringify(await store.queryLocal("media.movies", {}))}`);
+      log(`query_local → ${JSON.stringify(await db.call("media.movies", {}, { local: true }))}`);
 
     document.getElementById("add").onsubmit = async (e) => {
       e.preventDefault();
       const form = new FormData(e.target);
       const args = { id: crypto.randomUUID(), title: form.get("title"), kind: Number(form.get("kind")) };
       e.target.reset();
-      try { await store.call("media.add", args); log(`added ${args.title}`); }
+      try { await db.call("media.add", args); log(`added ${args.title}`); }
       catch (err) { log(`add failed: ${err.message}`); }
     };
   </script>

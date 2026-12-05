@@ -1,39 +1,32 @@
-// What the app holds: subscriptions, synchronous snapshots, listeners and
-// typed calls, whether the wasm client runs in this thread or in a Worker.
-// Typed by the app's generated `Ops`.
+// What the app holds: one typed client for reads, writes and calls, whether
+// the wasm client runs in this thread, in a Worker, or in a Worker shared by
+// every tab. Typed by the app's generated `Ops`.
 //
-//   // in this thread
-//   const store = new Store<Ops>(await open(user), httpTransport("/rpc"));
+//   const db = await open<Ops>({ name: `media-${user}`, worker: () => new Worker(...), params: { user } });
 //
-//   // in a Worker (see worker.ts for the worker's side)
-//   const store = await connect<Ops>(new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }), { user });
+//   const movies = db.media.live({ where: { kind: 0 }, orderBy: { title: "asc" } });
+//   movies.listen(() => render(movies.rows));        // movies.close() when done
 //
-//   const sub = store.subscribe("media.mine", {});
-//   store.listen(sub, () => render(store.get(sub)));
-//   await store.call("media.add", { id, kind: 0, title: "Alien" });
-//
-//   // synced tables with `engine.queries::<T>()`: typed queries on the cache
-//   const movies = store.live("media", { select: ["title"], where: { kind: 0 }, orderBy: { title: "asc" } });
-//
-//   // ...and `engine.writes::<T>()`: writes, on the cache at once, then checked by the server
-//   await store.update("media", { where: { id }, set: { title: "Alien³" } });
+//   await db.media.insert({ id, kind: 0, title: "Alien" });
+//   await db.media.update({ id }, { title: "Alien³" });
+//   await db.call("media.add", { ... });             // an op on the server
+//   db.sync();                                       // now, rather than in the background
 
 import { Engine, type Backend, type BackendEvent, type ClientEvent, type ClientLike, type Transport } from "./engine.ts";
 import {
   queryOp,
   writeOp,
-  type Delete,
   type Selected,
   type TableQuery,
-  type Update,
   type Upsert,
+  type Where,
   type Written,
 } from "./query.ts";
 import { HOST, channelPort, hold, locks, tabLock, type ChannelMsg } from "./channel.ts";
 import { connect as rpc, disconnect, type Port, type Remote } from "./rpc.ts";
 
 export { httpTransport, webSocketTransport, type Backend, type ClientEvent, type ClientLike, type Transport } from "./engine.ts";
-export type { Cond, Delete, Dir, OrderBy, Selected, TableQuery, Update, Upsert, Where, Written } from "./query.ts";
+export type { Cond, Dir, OrderBy, Selected, TableQuery, Upsert, Where, Written } from "./query.ts";
 
 /** What every app's generated `Ops` looks like. */
 export type OpsShape = {
@@ -43,31 +36,105 @@ export type OpsShape = {
   tables: Record<string, { row: unknown; insert: unknown; key: string; query: boolean; write: boolean }>;
 };
 
-/** A subscription id that remembers its row type. */
-export type Sub<R> = number & { readonly __row?: R };
-
 export type CollectionName<O extends OpsShape> = keyof O["collections"] & string;
 export type CallName<O extends OpsShape> = keyof O["calls"] & string;
 export type Row<O extends OpsShape, K extends CollectionName<O>> = O["collections"][K]["row"];
-type Flagged<O extends OpsShape, F extends "query" | "write"> = {
-  [K in keyof O["tables"]]: O["tables"][K][F] extends true ? K : never;
-}[keyof O["tables"]] &
-  string;
-/** Tables with a query op. */
-export type TableName<O extends OpsShape> = Flagged<O, "query">;
-/** Tables with a write op. */
-export type WritableName<O extends OpsShape> = Flagged<O, "write">;
 type AnyTable<O extends OpsShape> = keyof O["tables"] & string;
 export type TableRow<O extends OpsShape, T extends AnyTable<O>> = O["tables"][T]["row"];
-/** A row to insert: columns the database can fill in are optional. */
+/** A row to insert: columns filled in for you (scope, defaults, nullable) are optional. */
 export type TableInsert<O extends OpsShape, T extends AnyTable<O>> = O["tables"][T]["insert"];
 /** The primary key's column names. */
 export type TableKey<O extends OpsShape, T extends AnyTable<O>> = O["tables"][T]["key"] & keyof TableRow<O, T>;
+
+/** Where sync stands (`status()`). */
+export type Status = { unsynced: number; synced: boolean };
+
+// ---- live handles ------------------------------------------------------------------
+
+/**
+ * Rows kept current: a live table query or a collection. `rows` is the same
+ * array until the next change, so it suits `useSyncExternalStore` as is:
+ * `useSyncExternalStore(h.subscribe, h.getSnapshot)`.
+ */
+export class Live<R> {
+  #get: () => readonly R[];
+  #listen: (cb: () => void) => () => void;
+  #close: () => void;
+
+  /** @internal Made by the client. */
+  constructor(get: () => readonly R[], listen: (cb: () => void) => () => void, close: () => void) {
+    this.#get = get;
+    this.#listen = listen;
+    this.#close = close;
+  }
+
+  get rows(): readonly R[] {
+    return this.#get();
+  }
+
+  /** Called after every change. Returns the unlisten function. */
+  listen(cb: () => void): () => void {
+    return this.#listen(cb);
+  }
+
+  /** `listen` and `rows`, as `useSyncExternalStore` wants them (pre-bound). */
+  readonly subscribe = (cb: () => void) => this.listen(cb);
+  readonly getSnapshot = () => this.rows;
+
+  /** Stop: no more changes, and the client forgets the query. */
+  close(): void {
+    this.#close();
+  }
+}
+
+// `using rows = db.media.live(...)` where the runtime has explicit resource management.
+const dispose = (Symbol as { dispose?: symbol }).dispose;
+if (dispose) Object.defineProperty(Live.prototype, dispose, { value(this: Live<unknown>) { this.close(); } });
+
+// ---- tables ------------------------------------------------------------------------
+
+/** Reads on a synced table with `engine.queries`: from the client's own SQLite. */
+export type ReadTable<R> = {
+  /** The matching rows, once. `select` narrows the row type. */
+  query<const S extends keyof R = keyof R>(q?: TableQuery<R, S>): Promise<Selected<R, S>[]>;
+  /** The matching rows, kept current: re-run on every change to the table. */
+  live<const S extends keyof R = keyof R>(q?: TableQuery<R, S>): Live<Selected<R, S>>;
+};
+
+/** Writes on a synced table with `engine.writes`: to the client's own SQLite, synced in the background. */
+export type WriteTable<R, I, K extends keyof R> = {
+  /** New rows; fails if a key exists. Resolves with them as stored (scope, defaults filled in). */
+  insert(rows: I | readonly I[]): Promise<R[]>;
+  /** New rows whole; existing ones by key, changing only the columns given. */
+  upsert(rows: Upsert<R, I, K> | readonly Upsert<R, I, K>[]): Promise<R[]>;
+  /** Set columns (not the key or scope) on every row matching `where`. Resolves with the changed rows. */
+  update(where: Where<R>, set: Partial<Omit<R, K>>): Promise<R[]>;
+  /** Delete every row matching `where`. Resolves with how many went. */
+  delete(where: Where<R>): Promise<number>;
+};
+
+type TableOps<O extends OpsShape, T extends AnyTable<O>> = (O["tables"][T]["query"] extends true
+  ? ReadTable<TableRow<O, T>>
+  : {}) &
+  (O["tables"][T]["write"] extends true ? WriteTable<TableRow<O, T>, TableInsert<O, T>, TableKey<O, T>> : {});
+
+/** `db.media`, `db.people`, ...: one object per synced table. */
+export type Tables<O extends OpsShape> = { readonly [T in AnyTable<O>]: TableOps<O, T> };
+
+/** What `open` returns: the client's methods, plus one property per synced table. */
+export type Client<O extends OpsShape = OpsShape> = Store<O> & Tables<O>;
+
+// ---- the client --------------------------------------------------------------------
 
 const EMPTY: readonly never[] = Object.freeze([]);
 
 const list = <T>(x: T | readonly T[]): readonly T[] => (Array.isArray(x) ? x : [x]) as readonly T[];
 
+/**
+ * The client's methods. Get one from `open` (or `local`), which also gives
+ * it a property per synced table (`db.media`); `table(name)` is the same, for
+ * a table whose name a method here already uses.
+ */
 export class Store<O extends OpsShape = OpsShape> {
   #backend: Backend;
   #next = 1;
@@ -75,136 +142,113 @@ export class Store<O extends OpsShape = OpsShape> {
   /** What each subscription is, to subscribe again after a reset. */
   #opened = new Map<number, { op: string; args: unknown; local: boolean }>();
   #listeners = new Map<number, Set<() => void>>();
+  #tables = new Map<string, unknown>();
   /** Every client event, for logging. Errors are also `console.warn`ed. */
   onEvent: (e: ClientEvent) => void = () => {};
 
-  /** A wasm `JsClient` in this thread, talking to the server over `transport`. */
+  /** A wasm `JsClient` in this thread, talking to the server over `transport`. Prefer `local()`. */
   constructor(client: ClientLike, transport: Transport);
-  /** Any other backend (`connect` builds one for a Worker). It gets the Store's event sink. */
+  /** Any other backend (`connect` builds one for a Worker). It gets the client's event sink. */
   constructor(backend: (emit: (e: BackendEvent) => void) => Backend);
   constructor(a: ClientLike | ((emit: (e: BackendEvent) => void) => Backend), transport?: Transport) {
     const emit = (e: BackendEvent) => this.#deliver(e);
     this.#backend = typeof a === "function" ? a(emit) : new Engine(a, transport!).connect(emit, { owner: true });
+    // `db.media`: a table, unless it's one of the methods here.
+    return new Proxy(this, {
+      get: (target, prop) => {
+        if (typeof prop === "string" && !(prop in target)) {
+          // Not thenable or JSON-able: `await` and JSON.stringify probe these.
+          if (prop === "then" || prop === "toJSON") return undefined;
+          return target.table(prop as AnyTable<O>);
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+      set: (target, prop, value) => Reflect.set(target, prop, value, target),
+    });
   }
 
-  /** Watch a collection. Its cached rows follow at once: synchronously in this thread. */
-  subscribe<K extends CollectionName<O>>(op: K, args: O["collections"][K]["args"]): Sub<Row<O, K>> {
-    return this.#open(op, args, false);
-  }
-
-  /**
-   * Like `subscribe`, but never fetches: for tables kept current by sync.
-   * Fires whenever a pull (or any other reply) changes the rows.
-   */
-  watch<K extends CollectionName<O>>(op: K, args: O["collections"][K]["args"]): Sub<Row<O, K>> {
-    return this.#open(op, args, true);
-  }
-
-  unsubscribe(sub: number) {
-    this.#opened.delete(sub);
-    this.#snapshots.delete(sub);
-    this.#listeners.delete(sub);
-    this.#fire(this.#backend.unsubscribe(sub));
-  }
-
-  /** Same array until the next change: safe as a useSyncExternalStore snapshot. */
-  get<R>(sub: Sub<R>): readonly R[] {
-    return (this.#snapshots.get(sub) ?? EMPTY) as readonly R[];
-  }
-
-  /** Called after every change to `sub`'s rows. Returns the unlisten function. */
-  listen(sub: number, cb: () => void): () => void {
-    let set = this.#listeners.get(sub);
-    if (!set) this.#listeners.set(sub, (set = new Set()));
-    const listeners = set;
-    listeners.add(cb);
-    return () => void listeners.delete(cb);
-  }
-
-  /** Call an op on the server. Mutations refetch subscriptions and pull. */
-  async call<K extends CallName<O>>(op: K, args: O["calls"][K]["args"]): Promise<O["calls"][K]["output"]> {
-    return (await this.#backend.call(op, args)) as O["calls"][K]["output"];
-  }
-
-  /** Run a query against the local cache. */
-  async queryLocal<K extends CallName<O>>(op: K, args: O["calls"][K]["args"]): Promise<O["calls"][K]["output"]> {
-    return (await this.#backend.queryLocal(op, args)) as O["calls"][K]["output"];
+  /** A synced table's reads and writes, by name (what `db.<name>` returns). */
+  table<T extends AnyTable<O>>(name: T): TableOps<O, T> {
+    let t = this.#tables.get(name);
+    if (!t) this.#tables.set(name, (t = this.#table(name)));
+    return t as TableOps<O, T>;
   }
 
   /**
-   * Query a synced table's rows in the local cache, once. `select` narrows
-   * the result type to those columns.
+   * Call an op. On the server by default; `{ local: true }` runs a query op
+   * against the client's own SQLite instead.
    */
-  async query<T extends TableName<O>, const S extends keyof TableRow<O, T> = keyof TableRow<O, T>>(
-    table: T,
-    q: TableQuery<TableRow<O, T>, S> = {},
-  ): Promise<Selected<TableRow<O, T>, S>[]> {
-    return (await this.#backend.queryLocal(queryOp(table), q)) as Selected<TableRow<O, T>, S>[];
+  async call<K extends CallName<O>>(
+    op: K,
+    args: O["calls"][K]["args"],
+    { local = false }: { local?: boolean } = {},
+  ): Promise<O["calls"][K]["output"]> {
+    const out = local ? this.#backend.queryLocal(op, args) : this.#backend.call(op, args);
+    return (await out) as O["calls"][K]["output"];
   }
 
   /**
-   * `query`, kept current: a subscription that re-runs whenever a pull
-   * writes to the table, and fires only when its own rows change.
+   * A collection (a server-side query whose rows the client caches), kept
+   * current. For tables you don't sync: a synced table's `live` is the same
+   * thing without the fetch. `{ fetch: false }` only watches the cache.
    */
-  live<T extends TableName<O>, const S extends keyof TableRow<O, T> = keyof TableRow<O, T>>(
-    table: T,
-    q: TableQuery<TableRow<O, T>, S> = {},
-  ): Sub<Selected<TableRow<O, T>, S>> {
-    return this.#open(queryOp(table), q, true);
+  collection<K extends CollectionName<O>>(
+    op: K,
+    args: O["collections"][K]["args"],
+    { fetch = true }: { fetch?: boolean } = {},
+  ): Live<Row<O, K>> {
+    return this.#live(op, args, !fetch);
   }
 
-  // ---- writes: on the cache at once, then confirmed (or taken back) by the server ----
-
-  /** Insert rows; fails if a key exists. Resolves with the rows as stored (defaults filled in). */
-  async insert<T extends WritableName<O>>(
-    table: T,
-    rows: TableInsert<O, T> | readonly TableInsert<O, T>[],
-  ): Promise<TableRow<O, T>[]> {
-    return (await this.#write<T>(table, { insert: list(rows) })).rows;
-  }
-
-  /** Insert rows, or change the given columns of the ones that exist. */
-  async upsert<T extends WritableName<O>>(
-    table: T,
-    rows:
-      | Upsert<TableRow<O, T>, TableInsert<O, T>, TableKey<O, T>>
-      | readonly Upsert<TableRow<O, T>, TableInsert<O, T>, TableKey<O, T>>[],
-  ): Promise<TableRow<O, T>[]> {
-    return (await this.#write<T>(table, { upsert: list(rows) })).rows;
-  }
-
-  /** Set columns on every row matching `where` (`{}`: all of yours). Resolves with the changed rows. */
-  async update<T extends WritableName<O>>(
-    table: T,
-    change: Update<TableRow<O, T>, TableKey<O, T>>,
-  ): Promise<TableRow<O, T>[]> {
-    return (await this.#write<T>(table, { update: change })).rows;
-  }
-
-  /** Delete every row matching `where`. Resolves with how many went. */
-  async delete<T extends WritableName<O>>(table: T, change: Delete<TableRow<O, T>>): Promise<number> {
-    return (await this.#write<T>(table, { delete: change })).removed.length;
-  }
-
-  async #write<T extends WritableName<O>>(table: T, w: unknown): Promise<Written<TableRow<O, T>>> {
-    return (await this.#backend.call(writeOp(table), w)) as Written<TableRow<O, T>>;
-  }
-
-  /** Re-request every subscription and pull synced tables (reconnect, focus, ...). */
-  refetch() {
+  /** Sync now: push local writes, pull everyone else's, refresh collections. */
+  sync(): void {
     this.#fire(this.#backend.refetch());
   }
 
-  dispose() {
+  /** Whether everything written here has reached the server. */
+  status(): Promise<Status> {
+    return Promise.resolve(this.#backend.queryLocal("sync.status", {})) as Promise<Status>;
+  }
+
+  /** Shut the client down (and its worker, if it owns one). */
+  close(): void {
     this.#fire(this.#backend.dispose());
   }
 
-  #open(op: string, args: unknown, local: boolean): number {
+  #table(name: string) {
+    const write = async (w: unknown) => (await this.#backend.call(writeOp(name), w)) as Written<unknown>;
+    return {
+      query: async (q: unknown = {}) => await this.#backend.queryLocal(queryOp(name), q),
+      live: (q: unknown = {}) => this.#live(queryOp(name), q, true),
+      insert: async (rows: unknown) => (await write({ insert: list(rows) })).rows,
+      upsert: async (rows: unknown) => (await write({ upsert: list(rows) })).rows,
+      update: async (where: unknown, set: unknown) => (await write({ update: { where, set } })).rows,
+      delete: async (where: unknown) => (await write({ delete: { where } })).removed.length,
+    };
+  }
+
+  #live<R>(op: string, args: unknown, local: boolean): Live<R> {
     const sub = this.#next++;
     this.#snapshots.set(sub, EMPTY);
     this.#opened.set(sub, { op, args, local });
     this.#fire(this.#backend.subscribe(sub, op, args, local));
-    return sub;
+    return new Live<R>(
+      () => (this.#snapshots.get(sub) ?? EMPTY) as readonly R[],
+      (cb) => {
+        let set = this.#listeners.get(sub);
+        if (!set) this.#listeners.set(sub, (set = new Set()));
+        const listeners = set;
+        listeners.add(cb);
+        return () => void listeners.delete(cb);
+      },
+      () => {
+        if (!this.#opened.delete(sub)) return;
+        this.#snapshots.delete(sub);
+        this.#listeners.delete(sub);
+        this.#fire(this.#backend.unsubscribe(sub));
+      },
+    );
   }
 
   #deliver(e: BackendEvent) {
@@ -214,13 +258,13 @@ export class Store<O extends OpsShape = OpsShape> {
       return;
     }
     if (e.type === "rows" || e.type === "changed") {
-      if (!this.#snapshots.has(e.sub)) return; // unsubscribed meanwhile
+      if (!this.#snapshots.has(e.sub)) return; // closed meanwhile
       this.#snapshots.set(e.sub, e.rows);
       this.#listeners.get(e.sub)?.forEach((cb) => cb());
       if (e.type === "rows") return;
     }
     const ev: ClientEvent = e.type === "changed" ? { type: "changed", sub: e.sub } : e;
-    if (ev.type === "error") console.warn(`tandem: subscription ${ev.sub}: ${ev.message}`);
+    if (ev.type === "error") console.warn(`tandem: query ${ev.sub}: ${ev.message}`);
     if (ev.type === "failed") console.warn(`tandem: ${ev.op}: ${ev.message}`);
     this.onEvent(ev);
   }
@@ -230,6 +274,27 @@ export class Store<O extends OpsShape = OpsShape> {
   #fire(result: unknown) {
     if (result instanceof Promise) result.catch(() => {});
   }
+}
+
+/** A client whose wasm `JsClient` runs in this thread (tests, Deno, no worker). */
+export function local<O extends OpsShape>(client: ClientLike, transport: Transport): Client<O> {
+  return new Store<O>(client, transport) as Client<O>;
+}
+
+/**
+ * The client, in the best place available: a Worker shared by every tab of
+ * the app where Web Locks and BroadcastChannel exist (one OPFS database for
+ * all tabs: `connectShared`), else a Worker of its own (`connect`). `worker`
+ * starts a Worker running `serve` (worker.ts); `params` go to its `open`.
+ */
+export async function open<O extends OpsShape, P = unknown>(opts: {
+  /** One database (and one shared worker) per name: put the user in it. */
+  name: string;
+  worker: () => Worker;
+  params: P;
+}): Promise<Client<O>> {
+  const shared = typeof BroadcastChannel !== "undefined" && !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks;
+  return shared ? connectShared<O, P>(opts) : connect<O, P>(opts.worker(), opts.params);
 }
 
 /** What `serve` exposes in the worker: a Backend, plus `open`. */
@@ -244,7 +309,7 @@ export type HostApi = Backend & {
  * Pass a Worker to have `dispose` terminate it, or any `Port` (a MessagePort
  * to a worker another tab owns, say) to leave it running.
  */
-export async function connect<O extends OpsShape, P = unknown>(worker: Worker | Port, params: P): Promise<Store<O>> {
+export async function connect<O extends OpsShape, P = unknown>(worker: Worker | Port, params: P): Promise<Client<O>> {
   let emit!: (e: BackendEvent) => void;
   const remote = rpc<HostApi>(worker, (e) => emit(e as BackendEvent));
   const store = new Store<O>((sink) => {
@@ -274,10 +339,10 @@ export async function connect<O extends OpsShape, P = unknown>(worker: Worker | 
   try {
     await remote.open(params);
   } catch (err) {
-    store.dispose();
+    store.close();
     throw err;
   }
-  return store;
+  return store as Client<O>;
 }
 
 const isWorker = (w: Worker | Port): w is Worker => typeof Worker !== "undefined" && w instanceof Worker;
@@ -301,7 +366,7 @@ export async function connectShared<O extends OpsShape, P = unknown>(opts: {
   name: string;
   worker: () => Worker;
   params: P;
-}): Promise<Store<O>> {
+}): Promise<Client<O>> {
   const channel = `tandem:${opts.name}`;
   const me = crypto.randomUUID();
   await hold(tabLock(channel, me)); // the host cleans up after us once it's free
@@ -350,7 +415,7 @@ export async function connectShared<O extends OpsShape, P = unknown>(opts: {
     };
   });
   await first;
-  return store;
+  return store as Client<O>;
 }
 
 /**

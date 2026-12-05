@@ -9,7 +9,7 @@
 //! | file | |
 //! |---|---|
 //! | `ops.gen.ts` | the app's `Ops` map and every arg/row/output type |
-//! | `store.ts` | `Store` (client in this thread), `connect` (in a Worker), `connectShared` (one Worker for all tabs) |
+//! | `store.ts` | `open` (the client: in a Worker, shared by tabs when possible), `local` (in this thread) |
 //! | `query.ts` | types for table queries (`store.query` / `store.live`) |
 //! | `worker.ts` | `serve`: the worker's side of `connect` |
 //! | `engine.ts`, `rpc.ts`, `channel.ts` | what those are built on; `rpc.ts` also suits the app's own workers |
@@ -22,9 +22,9 @@
 #[cfg(feature = "ts")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Adapter {
-    /// `solid.ts`: `useCollection`, a subscription as a signal.
+    /// `solid.ts`: `useLive`, live rows as a signal.
     Solid,
-    /// `react.ts`: `useCollection`, a subscription as state.
+    /// `react.ts`: `useLive`, live rows as state.
     React,
 }
 

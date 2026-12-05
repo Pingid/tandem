@@ -291,7 +291,11 @@ impl Client {
                     Err(message) => self.events.push_back(Event::Error { sub, message }),
                     Ok(output) => {
                         let rows: Vec<RawRow> = serde_json::from_value(output)?;
-                        sql::reconcile(&self.db, &s.plan.table, &s.plan.filter, &rows)?;
+                        // A synced table is sync's: a fetch's rows could be
+                        // older than local writes, and its deletes untracked.
+                        if !self.ops.is_synced(&s.plan.table.name) {
+                            sql::reconcile(&self.db, &s.plan.table, &s.plan.filter, &rows)?;
+                        }
                         let table = s.plan.table.name.clone();
                         self.refresh_local(&table)?;
                     }
@@ -347,6 +351,8 @@ impl Client {
         decode: Decode,
         remote: bool,
     ) -> Result<SubId> {
+        // Collections over a synced table read the cache: sync keeps it current.
+        let remote = remote && !self.ops.is_synced(&plan.table.name);
         let op = op.into();
         let id = self.next();
         let raw = plan.run(&self.db)?;

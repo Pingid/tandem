@@ -29,6 +29,15 @@ export type MyMedia = Record<symbol, never>;
  */
 export type MyMovies = Record<symbol, never>;
 export type RemoveMedia = { id: string, };
+export type Status = { 
+/**
+ * Changed cells the server hasn't acknowledged yet (0: all saved).
+ */
+unsynced: number, 
+/**
+ * Whether this replica has synced with a server at all.
+ */
+synced: boolean, };
 /**
  * The sync op's args. The client fills them in (`prepare`); call it with `{}`.
  */
@@ -37,6 +46,10 @@ export type Sync = { site?: string,
  * The server the client last synced with: `since` and `push` are relative to it.
  */
 server?: string, since?: number, push?: ChangeSet, };
+/**
+ * Where this replica's sync stands: `store.status()` in JS. Runs locally.
+ */
+export type SyncStatus = Record<symbol, never>;
 export type Synced = { 
 /**
  * The server's site.
@@ -70,6 +83,7 @@ export type Ops = {
     "media.add": { args: AddMedia; output: null; mutation: true };
     "media.remove": { args: RemoveMedia; output: boolean; mutation: true };
     "sync": { args: Sync; output: Synced; mutation: false };
+    "sync.status": { args: SyncStatus; output: Status; mutation: false };
   };
   tables: {
     "media": {

@@ -6,7 +6,7 @@ import {
   say,
   useCollection,
   useMediaQuery,
-  useStore,
+  useDb,
   type Collection,
   type MediaRow,
 } from "../tandem";
@@ -15,11 +15,11 @@ import type { TableQuery } from "../../tandem/store.ts";
 const users = ["alice", "bob"];
 
 export const App = (props: { user: string }) => {
-  const store = useStore();
+  const db = useDb();
   const [showMovies, setShowMovies] = createSignal(true);
 
   const queryLocal = async () => {
-    const movies = await store.queryLocal("media.movies", {});
+    const movies = await db.call("media.movies", {}, { local: true });
     say(`queryLocal media.movies → ${movies.map((m) => m.title).join(", ") || "(empty)"}`);
   };
 
@@ -50,17 +50,17 @@ export const App = (props: { user: string }) => {
       </header>
 
       <p class="text-zinc-500">
-        Server replies take 400ms. Hide then show “My movies”: its cached rows render at once, then
-        the server revalidates them. Every panel reads the same local table, so one fetch can update
-        several. “Synced” never fetches: <code>media</code> is synced, and it re-renders when a pull
-        (on load, after every mutation, or the Pull button) writes to the table.
+        Server replies take 400ms. <code>media</code> is synced: every panel reads the same local
+        table, so a write here shows everywhere at once and reaches the server in the background.
+        The collections (“My movies”, “All my media”) are server-side queries; over a synced table
+        they read the cache rather than fetch, so they can never undo a local write.
       </p>
 
       <AddForm />
 
       <div class="flex flex-wrap gap-2">
         <Button onClick={() => setShowMovies((s) => !s)}>{showMovies() ? "Hide" : "Show"} “My movies”</Button>
-        <Button onClick={() => store.refetch()}>Refetch all</Button>
+        <Button onClick={() => db.sync()}>Sync now</Button>
         <Button onClick={queryLocal}>queryLocal media.movies</Button>
         <Button onClick={() => void pull()}>Pull</Button>
       </div>
@@ -82,8 +82,8 @@ export const App = (props: { user: string }) => {
 
 /** One subscription, alive while this component is mounted. */
 const MediaPanel = (props: { title: string; op: Collection; removable?: boolean; local?: boolean }) => {
-  const store = useStore();
-  const rows = useCollection(props.op, {}, { local: props.local });
+  const db = useDb();
+  const rows = useCollection(props.op, {}, { fetch: !props.local });
   let list: HTMLUListElement | undefined;
 
   // Flash the list whenever the rows change.
@@ -104,7 +104,7 @@ const MediaPanel = (props: { title: string; op: Collection; removable?: boolean;
                 <button
                   class="rounded px-2 text-zinc-400 hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-950"
                   title="Remove"
-                  onClick={() => store.call("media.remove", { id: m.id })}
+                  onClick={() => db.call("media.remove", { id: m.id })}
                 >
                   ×
                 </button>
@@ -134,7 +134,7 @@ const QueryPanel = () => {
     orderBy: { title: "asc" },
   });
 
-  const store = useStore();
+  const db = useDb();
   const [title, setTitle] = createSignal("");
   // Table writes land on the cache at once; the server confirms or refuses.
   const insert = async (as: string) => {
@@ -142,7 +142,7 @@ const QueryPanel = () => {
     const row = { id: crypto.randomUUID(), user_id: as, kind: 0, title: title() || "Untitled" };
     setTitle("");
     try {
-      const [stored] = await store.insert("media", row);
+      const [stored] = await db.media.insert(row);
       say(`insert confirmed: ${stored!.title}`);
     } catch (err) {
       say(`insert refused: ${(err as Error).message}`);
@@ -150,7 +150,7 @@ const QueryPanel = () => {
   };
   // `validate` runs on the client too, so this fails before anything is sent.
   const insertBlank = () =>
-    store.insert("media", { id: crypto.randomUUID(), kind: 0, title: " " }).catch((e) => say(`insert refused: ${e.message}`));
+    db.media.insert({ id: crypto.randomUUID(), kind: 0, title: " " }).catch((e) => say(`insert refused: ${e.message}`));
 
   return (
     <Panel title="Live query (media.query) + writes (media.write)" note="local writes, synced in the background">
@@ -192,12 +192,12 @@ const QueryPanel = () => {
 };
 
 const QueryRows = (props: { q: TableQuery<MediaRow, "id" | "title" | "kind"> }) => {
-  const store = useStore();
+  const db = useDb();
   const rows = useMediaQuery(props.q);
   const flip = (m: { id: string; kind: number }) =>
-    store.update("media", { where: { id: m.id }, set: { kind: m.kind ? 0 : 1 } }).catch((e) => say(`update: ${e.message}`));
+    db.media.update({ id: m.id }, { kind: m.kind ? 0 : 1 }).catch((e) => say(`update: ${e.message}`));
   const remove = (id: string) =>
-    store.delete("media", { where: { id } }).then((n) => say(`deleted ${n}`), (e) => say(`delete: ${e.message}`));
+    db.media.delete({ id }).then((n) => say(`deleted ${n}`), (e) => say(`delete: ${e.message}`));
   return (
     <ul class="-mx-2">
       <For each={rows()} fallback={<li class="px-2 py-1 text-zinc-400">no matches</li>}>
@@ -222,7 +222,7 @@ const QueryRows = (props: { q: TableQuery<MediaRow, "id" | "title" | "kind"> }) 
 };
 
 const AddForm = () => {
-  const store = useStore();
+  const db = useDb();
   const [busy, setBusy] = createSignal(false);
 
   const submit = async (e: SubmitEvent) => {
@@ -233,7 +233,7 @@ const AddForm = () => {
     if (!title) return;
     setBusy(true);
     try {
-      await store.call("media.add", { id: crypto.randomUUID(), title, kind: Number(data.get("kind")) });
+      await db.call("media.add", { id: crypto.randomUUID(), title, kind: Number(data.get("kind")) });
       say(`added ${title}`);
       form.reset();
     } catch (err) {

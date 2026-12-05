@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tandem_schema::Table;
 
-use crate::op::{Custom, Op};
+use crate::op::{Custom, Op, Query, query};
 use crate::rusqlite::Connection;
 use crate::sql::RawRow;
 use crate::{Bundle, Ctx, Result, Router};
@@ -70,6 +70,44 @@ impl Op for Sync {
     type Output = Synced;
 }
 
+/// Where this replica's sync stands: `store.status()` in JS. Runs locally.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct SyncStatus {}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts", derive(ts_rs::TS))]
+pub struct Status {
+    /// Changed cells the server hasn't acknowledged yet (0: all saved).
+    pub unsynced: i64,
+    /// Whether this replica has synced with a server at all.
+    pub synced: bool,
+}
+
+impl Op for SyncStatus {
+    const NAME: &'static str = "sync.status";
+    type Output = Status;
+}
+
+impl Query for SyncStatus {
+    fn run(&self, _: &Ctx, db: &Connection) -> Result<Status> {
+        if clock::get::<String>(db, "site")?.is_none() {
+            return Ok(Status::default());
+        }
+        let server: Option<String> = clock::get(db, "server")?;
+        let acked: i64 = clock::get(db, "acked")?.unwrap_or(0);
+        let unsynced = db.query_row(
+            "SELECT count(*) FROM _sync_clock WHERE via IS NULL AND ver > ?",
+            [acked],
+            |r| r.get(0),
+        )?;
+        Ok(Status {
+            unsynced,
+            synced: server.is_some(),
+        })
+    }
+}
+
 /// A table registered with the engine.
 #[derive(Clone)]
 pub(crate) struct SyncedTable {
@@ -96,11 +134,11 @@ impl SyncEngine {
     /// both the server's database and each client's.
     pub fn sync<T: SyncTable>(&self) -> impl Bundle + use<T> {
         let engine = self.clone();
-        #[cfg_attr(not(feature = "ts"), allow(unused_mut))]
         move |mut router: Router| {
             let table = T::table_def();
             #[cfg(feature = "ts")]
             router.ts.sync::<T>();
+            router.mark_synced(&table.name);
             {
                 let mut tables = engine.tables.lock().unwrap();
                 assert!(
@@ -139,12 +177,14 @@ impl SyncEngine {
 
     fn register(&self, router: Router) -> Router {
         let (serve, prepare, apply) = (self.clone(), self.clone(), self.clone());
-        router.bundle(
-            Custom::new(move |cx, db, s: Sync| serve.serve(cx, db, s))
-                .prepare(move |cx, db, _| prepare.prepare(cx, db))
-                .apply(move |cx, db, out| apply.apply(cx, db, out))
-                .on_refetch(),
-        )
+        router
+            .bundle(
+                Custom::new(move |cx, db, s: Sync| serve.serve(cx, db, s))
+                    .prepare(move |cx, db, _| prepare.prepare(cx, db))
+                    .apply(move |cx, db, out| apply.apply(cx, db, out))
+                    .on_refetch(),
+            )
+            .bundle(query::<SyncStatus>())
     }
 
     /// Every table, with `cx`'s scope for it.
@@ -187,9 +227,12 @@ impl SyncEngine {
         let compacted: i64 = clock::get(db, "compacted")?.unwrap_or(0);
         let reset = since > 0 && since < compacted;
         let since = if reset { 0 } else { since };
-        // A reset lists everything, the client's own cells too: it drops
-        // whatever the list leaves out.
-        let pull = changes::collect(db, &tables, since, (!reset).then_some(from.as_str()))?;
+        // A pull from the start (first sync, a replaced server, a reset) lists
+        // everything, the client's own cells too: a reset drops whatever the
+        // list leaves out, and a client that lost rows gets them back. Echoes
+        // cost nothing: the merge skips cells it already has.
+        let skip_echo = (since > 0).then_some(from.as_str());
+        let pull = changes::collect(db, &tables, since, skip_echo)?;
         Ok(Synced {
             site,
             acked: push.until,

@@ -1,18 +1,15 @@
-// The app's glue to tandem: start the client in a worker once, then
-// `useCollection` ties a subscription to a component's lifetime.
+// The app's glue to tandem: open the client once, then `useLive` ties live
+// rows to a component's lifetime.
 
 import { createSignal, onCleanup, type Accessor } from "solid-js";
 import type { Ops } from "../tandem/ops.gen.ts";
+import { useLive } from "../tandem/solid.ts";
 import {
-  useCollection as collection,
-  useQuery as query,
-} from "../tandem/solid.ts";
-import {
-  connectShared,
+  open,
+  type Client,
   type CollectionName,
   type Row,
   type Selected,
-  type Store,
   type TableQuery,
   type TableRow,
 } from "../tandem/store.ts";
@@ -23,63 +20,63 @@ export type Collection = CollectionName<Ops>;
 /** A `media` row as table queries see it. */
 export type MediaRow = TableRow<Ops, "media">;
 
-let store: Store<Ops> | undefined;
+let db: Client<Ops> | undefined;
 let me = "";
 
 /** Who `connect` signed in as. */
 export const currentUser = () => me;
 
 /**
- * Join `user`'s client: one worker (./worker.ts) for all this user's tabs,
+ * Open `user`'s client: one worker (./worker.ts) for all this user's tabs,
  * started by whichever tab leads. It reaches the server over Vite's `/ws` proxy.
  */
-export async function connect(user: string): Promise<Store<Ops>> {
+export async function connect(user: string): Promise<Client<Ops>> {
   me = user;
-  store = await connectShared<Ops, Params>({
+  db = await open<Ops, Params>({
     name: `media-${user}`,
     worker: () => new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }),
     params: { user },
   });
-  store.onEvent = (ev) => say(JSON.stringify(ev));
-  void store.call("sync", {}).then(logSync);
-  return store;
+  db.onEvent = (ev) => say(JSON.stringify(ev));
+  void db.call("sync", {}).then(logSync);
+  return db;
 }
 
-export function useStore(): Store<Ops> {
-  if (!store) throw new Error("call connect() before rendering");
-  return store;
+export function useDb(): Client<Ops> {
+  if (!db) throw new Error("call connect() before rendering");
+  return db;
 }
 
-/** The Solid adapter's `useCollection` on the app's store, with logging. */
+/** A collection's rows while the component lives, with logging. */
 export function useCollection<K extends Collection>(
   op: K,
   args: Ops["collections"][K]["args"],
-  { local = false } = {},
+  { fetch = true } = {},
 ): Accessor<readonly Row<Ops, K>[]> {
-  say(`${local ? "watch" : "subscribe"} ${op}`);
-  onCleanup(() => say(`unsubscribe ${op}`));
-  return collection(useStore(), op, args, { local });
+  say(`${fetch ? "fetch" : "watch"} ${op}`);
+  onCleanup(() => say(`close ${op}`));
+  const db = useDb();
+  return useLive(() => db.collection(op, args, { fetch }));
 }
 
-/** The Solid adapter's `useQuery` on `media`, with logging. */
+/** A live query on `media` while the component lives, with logging. */
 export function useMediaQuery<const S extends keyof MediaRow = keyof MediaRow>(
   q: TableQuery<MediaRow, S>,
 ): Accessor<readonly Selected<MediaRow, S>[]> {
-  say(`live media.query ${JSON.stringify(q)}`);
-  onCleanup(() => say("stop media.query"));
-  return query(useStore(), "media", q);
+  say(`live media ${JSON.stringify(q)}`);
+  onCleanup(() => say("close media query"));
+  const db = useDb();
+  return useLive(() => db.media.live(q));
 }
 
-/** Sync now (it also runs after every local write, and every 30 s), and log it. */
+/** Sync now (it also runs after every local write, on pushes and every 30 s), and log it. */
 export function pull() {
-  return useStore().call("sync", {}).then(logSync);
+  return useDb().call("sync", {}).then(logSync);
 }
 
 function logSync(s: Ops["calls"]["sync"]["output"]) {
   const refused = s.rejected ? `, ${s.rejected} rows refused` : "";
-  say(
-    `sync → pushed ${s.applied} cells${refused}; pulled ${s.pull.changes.length} cells @${s.pull.until}`,
-  );
+  say(`sync → pushed ${s.applied} cells${refused}; pulled ${s.pull.changes.length} cells @${s.pull.until}`);
 }
 
 // ---- event log ----------------------------------------------------------------

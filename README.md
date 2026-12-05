@@ -72,7 +72,7 @@ while let Some(ev) = client.poll_event() { /* Changed(sub), Done(req), ... */ }
 
 Local-first: every client holds its rows in its own SQLite and writes them
 directly; the server holds everyone's. Triggers record each changed column with a
-hybrid logical clock, whatever made the write (a tandem op, `store.update`, raw
+hybrid logical clock, whatever made the write (a tandem op, `db.media.update`, raw
 SQL), and sync swaps the changed cells both ways in one round trip, merging per
 column: last writer wins. Concurrent edits to different columns both survive;
 a delete beats concurrent edits; every replica ends up with the same rows.
@@ -136,13 +136,13 @@ The generated `Ops` then carries the table's row type (from its columns:
 and the query is typed from it:
 
 ```ts
-const movies = await store.query("media", {
+const movies = await db.media.query({
   select: ["title", "kind"],             // result: { title: string; kind: number }[]
   where: { kind: { in: [0, 1] }, title: { like: "%alien%" } },
   orderBy: [{ kind: "desc" }, { title: "asc" }],
   limit: 25,
 });
-const live = store.live("media", { where: { kind: 0 } }); // a Sub, re-run by every pull
+const live = db.media.live({ where: { kind: 0 } }); // re-run on every change: live.rows
 ```
 
 Operators: `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `notIn`, `like`, `isNull`,
@@ -160,10 +160,10 @@ let ops = Router::new()
 ```
 
 ```ts
-await store.insert("media", { id, kind: 0, title: "Alien" });            // user_id: filled in
-await store.upsert("media", { id, title: "Aliens" });                     // existing row: key + changes
-await store.update("media", { where: { kind: 0 }, set: { title: "?" } }); // not the key or scope
-await store.delete("media", { where: { id } });
+await db.media.insert({ id, kind: 0, title: "Alien" }); // user_id: filled in
+await db.media.upsert({ id, title: "Aliens" });          // existing row: key + changes
+await db.media.update({ kind: 0 }, { title: "?" });      // where, set (not the key or scope)
+await db.media.delete({ id });
 ```
 
 They run on the client's SQLite: every query and collection on the table updates
@@ -182,44 +182,50 @@ tandem::ts::write("web/src/tandem", &ops(), &[Adapter::Solid])?; // or React, or
 ```
 
 That writes `ops.gen.ts` (your ops' types), `store.ts`, `worker.ts`, their internals
-(`engine.ts`, `rpc.ts`) and any adapters. The client runs in the page or in a Worker
-behind the same `Store` API:
+(`engine.ts`, `rpc.ts`, `channel.ts`) and any adapters. Then:
 
 ```ts
-// in the page
-const store = new Store<Ops>(await open("alice"), httpTransport("/rpc"));
+const db = await open<Ops>({
+  name: `media-${user}`, // one database (and one worker) per name
+  worker: () => new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }),
+  params: { user },
+});
 
-// or in a Worker: wasm, SQLite and network off the main thread, and OPFS persistence
-const store = await connect<Ops>(new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }), { user: "alice" });
+const movies = db.media.live({ where: { kind: 0 } }); // a synced table, kept current
+movies.listen(() => render(movies.rows));            // rows: synchronous, stable until a change
+movies.close();
 
-const sub = store.subscribe("media.my_movies", {});
-store.listen(sub, () => render(store.get(sub))); // reads stay synchronous
-await store.call("media.add", { id, kind: 0, title: "Alien" });
+await db.media.update({ id }, { title: "Alien³" });  // local, synced in the background
+await db.call("media.add", { id, kind: 0, title: "Alien" }); // an op on the server
+db.sync();                                           // now, not in the background
+await db.status();                                   // { unsynced, synced }
 ```
 
 ```ts
 // worker.ts
 serve(async ({ user }: { user: string }) => {
   await init();
-  return { client: await open(user, { persist: true }), transport: httpTransport("/rpc") };
+  return { client: await open(user, { persist: true }), transport: webSocketTransport(`/ws?user=${user}`) };
 });
 ```
 
-**Several tabs, one database.** Only one context can own an OPFS database, so
-`connectShared` elects a leader tab (Web Locks); it runs the worker, and every
-tab's Store talks to that worker over a BroadcastChannel. Writes in one tab show
-in the others at once. When the leader closes, another tab takes over and the
-Stores subscribe again by themselves.
+The client runs in a Worker: wasm, SQLite and network off the main thread, OPFS
+persistence. Only one context can own an OPFS database, so where the browser
+allows, `open` shares one worker between all the app's tabs: they elect a leader
+(Web Locks) that runs it, and every tab talks to it over a BroadcastChannel.
+Writes in one tab show in the others at once; when the leader closes, another tab
+takes over and live queries carry on. `local(client, transport)` runs the client in
+this thread instead (tests, Deno).
 
-```ts
-const store = await connectShared<Ops>({
-  name: `media-${user}`, // one database (and one worker) per name
-  worker: () => new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }),
-  params: { user },
-});
-```
+- `db.<table>` for each synced table: `query` / `live` with `engine.queries`,
+  `insert` / `upsert` / `update` / `delete` with `engine.writes`.
+- `db.collection(op, args)`: a server-side query whose rows are cached and kept
+  current, for tables you don't sync.
+- `db.call(op, args)`: any op on the server; `{ local: true }` runs a query op on
+  the client's SQLite.
 
-With the Solid adapter: `const movies = useCollection(store, "media.my_movies", {})`.
+Live handles suit React as they are (`useSyncExternalStore(h.subscribe, h.getSnapshot)`);
+the adapters wrap them: `const movies = useLive(() => db.media.live(q))`.
 `rpc.ts` is a small typed RPC (`expose` / `connect`) that also suits the app's own workers.
 
 ## Crates

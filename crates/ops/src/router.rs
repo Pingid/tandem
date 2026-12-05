@@ -71,6 +71,9 @@ pub(crate) type Apply = Box<dyn Fn(&Ctx, &Connection, Json) -> Result<Vec<String
 pub struct Router {
     ops: HashMap<String, Entry>,
     installs: Vec<Install>,
+    /// Tables a sync engine owns: the client never overwrites them from a
+    /// collection fetch (sync merges them; a fetch would clobber local writes).
+    synced: std::collections::HashSet<String>,
     /// Bundles record their TS types here as they register.
     #[cfg(feature = "ts")]
     pub(crate) ts: crate::ts::TsOps,
@@ -84,6 +87,15 @@ impl Router {
     /// Register everything a [`Bundle`] provides.
     pub fn bundle(self, b: impl Bundle) -> Self {
         b.register(self)
+    }
+
+    /// Whether a sync engine owns `table` (see `SyncEngine::sync`).
+    pub fn is_synced(&self, table: &str) -> bool {
+        self.synced.contains(table)
+    }
+
+    pub(crate) fn mark_synced(&mut self, table: &str) {
+        self.synced.insert(table.to_string());
     }
 
     pub fn has(&self, op: &str) -> bool {
