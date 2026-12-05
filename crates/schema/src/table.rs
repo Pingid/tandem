@@ -31,7 +31,7 @@ impl Table {
         }
     }
 
-    pub fn column<T: SqlType>(mut self, name: impl Into<String>) -> Self {
+    pub fn column<T: TypeSpec>(mut self, name: impl Into<String>) -> Self {
         // let (name, default) = column.meta();
         let v = Column {
             name: name.into(),

@@ -59,6 +59,25 @@ macro_rules! table {
                 }
             )*
 
+            #[allow(dead_code)]
+            pub struct Row {
+                $( pub $col: <$ty as SqlType>::Rust),*
+            }
+
+            impl $crate::Selection for Row {
+                type Table = Table;
+                type Out = Row;
+
+                fn push_columns(cols: &mut Vec<&'static str>) {
+                    $( cols.push(stringify!($col)); )*
+                }
+                fn from_row(row: &$crate::rusqlite::Row<'_>) -> rusqlite::Result<Self::Out> {
+                    Ok(Row {
+                        $( $col: <$col as Selection>::from_row(row)? ),*
+                    })
+                }
+            }
+
             // Compile-time check that every primary key names a declared column.
             mod inner {
                 $(

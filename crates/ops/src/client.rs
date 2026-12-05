@@ -48,7 +48,7 @@ pub struct Req<O> {
 type Decode = fn(Vec<RawRow>) -> Result<Box<dyn Any>>;
 
 struct SubState {
-    op: &'static str,
+    op: String,
     args: serde_json::Value,
     table: Table,
     filter: Filter,
@@ -68,7 +68,7 @@ enum Pending {
     /// A [`Custom`](crate::op::Custom) op: its reply goes through the op's `apply` first.
     /// `quiet` ones (from `refetch_all`) leave no result to `take`.
     Custom {
-        op: &'static str,
+        op: String,
         quiet: bool,
     },
 }
@@ -246,13 +246,13 @@ impl Client {
             .subs
             .iter()
             .filter(|(_, s)| s.remote)
-            .map(|(id, s)| (*id, s.op, s.args.clone()))
+            .map(|(id, s)| (*id, s.op.clone(), s.args.clone()))
             .collect();
         for (id, op, args) in subs {
-            self.send(Pending::Sub(id), op, args);
+            self.send(Pending::Sub(id), &op, args);
         }
         for op in self.ops.refetch_ops() {
-            self.call_as(op, serde_json::json!({}), true)?;
+            self.call_as(&op, serde_json::json!({}), true)?;
         }
         Ok(())
     }
@@ -298,7 +298,7 @@ impl Client {
             }
             Pending::Custom { op, quiet } => {
                 let result = match result {
-                    Ok(output) => match self.apply(op, output.clone()) {
+                    Ok(output) => match self.apply(&op, output.clone()) {
                         Ok(()) => Ok(output),
                         Err(e) => Err(e.to_string()),
                     },
@@ -328,20 +328,21 @@ impl Client {
 
     fn add_sub(
         &mut self,
-        op: &'static str,
+        op: impl Into<String>,
         args: serde_json::Value,
         table: Table,
         filter: Filter,
         decode: Decode,
         remote: bool,
     ) -> Result<SubId> {
+        let op = op.into();
         let id = self.next();
         let raw = sql::select(&self.db, &table, &filter)?;
         let snapshot = decode(raw.clone())?;
         self.subs.insert(
             id,
             SubState {
-                op,
+                op: op.clone(),
                 args: args.clone(),
                 table,
                 filter,
@@ -352,7 +353,7 @@ impl Client {
             },
         );
         if remote {
-            self.send(Pending::Sub(id), op, args);
+            self.send(Pending::Sub(id), &op, args);
         }
         Ok(id)
     }
@@ -367,11 +368,17 @@ impl Client {
                     Some(prepare) => prepare(&self.cx, &self.db, args)?,
                     None => args,
                 };
-                (Pending::Custom { op: name, quiet }, args)
+                (
+                    Pending::Custom {
+                        op: name.clone(),
+                        quiet,
+                    },
+                    args,
+                )
             }
             _ => (Pending::Call, args),
         };
-        Ok(self.send(pending, name, args))
+        Ok(self.send(pending, &name, args))
     }
 
     /// Run a custom op's `apply` in a transaction, then re-run what it touched.

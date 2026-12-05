@@ -28,14 +28,13 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use tandem_schema::{Table, TableDef};
+use tandem_schema::Table;
 
 use crate::op::{Custom, Op};
 use crate::rusqlite::types::Value as Sql;
 use crate::rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use crate::sql::{RawRow, delete_keys, key, quote, select, upsert};
-use crate::wire::ReqId;
-use crate::{Bundle, Client, Ctx, Filter, Result, Router};
+use crate::{Bundle, Ctx, Filter, Result, Router};
 
 use super::SyncTable;
 
@@ -77,11 +76,11 @@ impl Op for Pull {
     type Output = Pulled;
 }
 
-/// Ask the server for changes. The reply is applied to the cache when it lands
-/// (`Changed` for every subscription or watch on a table it touched).
-pub fn pull(client: &mut Client) -> Result<ReqId> {
-    client.call_raw(Pull::NAME, serde_json::json!({}))
-}
+// /// Ask the server for changes. The reply is applied to the cache when it lands
+// /// (`Changed` for every subscription or watch on a table it touched).
+// pub fn pull(client: &mut Client) -> Result<ReqId> {
+//     client.call_raw(Pull::NAME, serde_json::json!({}))
+// }
 
 #[derive(Clone)]
 struct Synced {
@@ -105,6 +104,7 @@ impl SyncEngine {
     /// router also brings the engine's op, `install` step and refetch hook.
     pub fn sync<T: SyncTable>(&self) -> impl Bundle + use<T> {
         let engine = self.clone();
+        #[cfg_attr(not(feature = "ts"), allow(unused_mut))]
         move |mut router: Router| {
             let table = T::table_def();
 

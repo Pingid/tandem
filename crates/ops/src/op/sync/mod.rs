@@ -29,6 +29,8 @@ use crate::{Ctx, Filter, Result};
 mod engine;
 pub use engine::*;
 
+mod query;
+
 /// A table the engine syncs. Implemented by the app, once per table.
 pub trait SyncTable: TableDef + 'static {
     /// Which rows `cx` may see. Plain column predicates only: it also runs on

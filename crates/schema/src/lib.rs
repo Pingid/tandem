@@ -1,5 +1,4 @@
 mod from;
-mod macros;
 mod select;
 mod sql;
 mod table;
@@ -10,6 +9,9 @@ pub use select::{Field, Selection, select};
 pub use sql::Sql;
 pub use table::*;
 pub use types::*;
+
+mod feat;
+pub use feat::*;
 
 /// Re-exported so `table!` expands in crates without a direct rusqlite dependency.
 pub use rusqlite;
