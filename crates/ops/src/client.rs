@@ -10,11 +10,11 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::marker::PhantomData;
 
 use rusqlite::Connection;
-use tandem_schema::{Table, TableDef};
+use tandem_schema::TableDef;
 
 use crate::op::{Collection, Mutation, Op, Query};
 use crate::router::{Kind, Router};
-use crate::sql::{self, Filter, RawRow};
+use crate::sql::{self, Plan, RawRow};
 use crate::wire::{ClientMsg, ReqId, ServerMsg};
 use crate::{Ctx, Result};
 
@@ -50,8 +50,8 @@ type Decode = fn(Vec<RawRow>) -> Result<Box<dyn Any>>;
 struct SubState {
     op: String,
     args: serde_json::Value,
-    table: Table,
-    filter: Filter,
+    /// What it reads: a collection's table and filter, or a table query.
+    plan: Plan,
     /// Last rows seen, for change detection.
     raw: Vec<RawRow>,
     /// The same rows as `Vec<C::Row>`, so `get` can hand out a stable `&[Row]`.
@@ -112,8 +112,7 @@ impl Client {
         let id = self.add_sub(
             C::NAME,
             args,
-            C::Row::table_def(),
-            c.filter(&self.cx)?,
+            Plan::all(C::Row::table_def(), c.filter(&self.cx)?),
             decode,
             true,
         )?;
@@ -131,8 +130,7 @@ impl Client {
         let id = self.add_sub(
             C::NAME,
             args,
-            C::Row::table_def(),
-            c.filter(&self.cx)?,
+            Plan::all(C::Row::table_def(), c.filter(&self.cx)?),
             decode,
             false,
         )?;
@@ -188,26 +186,30 @@ impl Client {
 
     // ---- the same, by name (for JS) ---------------------------------------------
 
-    /// `subscribe`, for a collection registered in `ops`.
+    /// `subscribe`, for a collection registered in `ops`. A local op (a table
+    /// query) has nothing to fetch, so it's watched instead.
     pub fn subscribe_raw(&mut self, op: &str, args: serde_json::Value) -> Result<SubId> {
-        let (name, entry) = self.ops.entry(op)?;
-        let Kind::Collection(locate) = entry.kind else {
-            anyhow::bail!("{op:?} is not a collection");
-        };
-        let (table, filter) = locate(&self.cx, args.clone())?;
-        let decode: Decode = |raw| Ok(Box::new(raw) as Box<dyn Any>);
-        self.add_sub(name, args, table, filter, decode, true)
+        self.sub_raw(op, args, true)
     }
 
-    /// `watch`, for a collection registered in `ops`.
+    /// `watch`, for a collection or a local op (a table query) registered in
+    /// `ops`: re-run whenever a reply writes to its table.
     pub fn watch_raw(&mut self, op: &str, args: serde_json::Value) -> Result<SubId> {
+        self.sub_raw(op, args, false)
+    }
+
+    fn sub_raw(&mut self, op: &str, args: serde_json::Value, fetch: bool) -> Result<SubId> {
         let (name, entry) = self.ops.entry(op)?;
-        let Kind::Collection(locate) = entry.kind else {
-            anyhow::bail!("{op:?} is not a collection");
+        let (plan, remote) = match entry.kind {
+            Kind::Collection(locate) => {
+                let (table, filter) = locate(&self.cx, args.clone())?;
+                (Plan::all(table, filter), fetch)
+            }
+            Kind::Local(compile) => (compile(&self.cx, args.clone())?, false),
+            _ => anyhow::bail!("{op:?} is not a collection or table query"),
         };
-        let (table, filter) = locate(&self.cx, args.clone())?;
         let decode: Decode = |raw| Ok(Box::new(raw) as Box<dyn Any>);
-        self.add_sub(name, args, table, filter, decode, false)
+        self.add_sub(name, args, plan, decode, remote)
     }
 
     pub fn unsubscribe_raw(&mut self, sub: SubId) {
@@ -234,7 +236,9 @@ impl Client {
     /// Run a registered query (or collection) against the local cache.
     pub fn query_local_raw(&self, op: &str, args: serde_json::Value) -> Result<serde_json::Value> {
         match self.ops.entry(op)?.1.kind {
-            Kind::Query | Kind::Collection(_) => self.ops.run(&self.cx, &self.db, op, args),
+            Kind::Query | Kind::Collection(_) | Kind::Local(_) => {
+                self.ops.run(&self.cx, &self.db, op, args)
+            }
             _ => anyhow::bail!("{op:?} only runs on the server"),
         }
     }
@@ -281,8 +285,8 @@ impl Client {
                     Err(message) => self.events.push_back(Event::Error { sub, message }),
                     Ok(output) => {
                         let rows: Vec<RawRow> = serde_json::from_value(output)?;
-                        sql::reconcile(&self.db, &s.table, &s.filter, &rows)?;
-                        let table = s.table.name.clone();
+                        sql::reconcile(&self.db, &s.plan.table, &s.plan.filter, &rows)?;
+                        let table = s.plan.table.name.clone();
                         self.refresh_local(&table)?;
                     }
                 }
@@ -330,22 +334,20 @@ impl Client {
         &mut self,
         op: impl Into<String>,
         args: serde_json::Value,
-        table: Table,
-        filter: Filter,
+        plan: Plan,
         decode: Decode,
         remote: bool,
     ) -> Result<SubId> {
         let op = op.into();
         let id = self.next();
-        let raw = sql::select(&self.db, &table, &filter)?;
+        let raw = plan.run(&self.db)?;
         let snapshot = decode(raw.clone())?;
         self.subs.insert(
             id,
             SubState {
                 op: op.clone(),
                 args: args.clone(),
-                table,
-                filter,
+                plan,
                 raw,
                 snapshot,
                 decode,
@@ -401,8 +403,12 @@ impl Client {
     /// Re-run every subscription on `table` against the cache; notify the changed ones.
     /// This is what makes one fetch update every view of the same rows.
     fn refresh_local(&mut self, table: &str) -> Result<()> {
-        for (id, s) in self.subs.iter_mut().filter(|(_, s)| s.table.name == table) {
-            let raw = sql::select(&self.db, &s.table, &s.filter)?;
+        for (id, s) in self
+            .subs
+            .iter_mut()
+            .filter(|(_, s)| s.plan.table.name == table)
+        {
+            let raw = s.plan.run(&self.db)?;
             if raw != s.raw {
                 s.snapshot = (s.decode)(raw.clone())?;
                 s.raw = raw;

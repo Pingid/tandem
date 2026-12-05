@@ -34,9 +34,28 @@ impl Ty {
     pub const BLOB: Ty = Ty::Blob(Blob);
 }
 
+/// What a column's values mean, beyond how SQLite stores them: decides how
+/// they cross into JSON (`Bool` as `true`, not `1`; `Json` parsed, not text).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Logical {
+    /// As stored: INTEGER/REAL as numbers, TEXT as strings, BLOB as byte arrays.
+    #[default]
+    Plain,
+    /// INTEGER 0/1 as `false`/`true`.
+    Bool,
+    /// TEXT holding JSON, as the parsed value.
+    Json,
+}
+
 pub trait TypeSpec {
     /// SQLite storage type used in `CREATE TABLE`.
     fn ty() -> Ty;
+    fn logical() -> Logical {
+        Logical::Plain
+    }
     fn nullable() -> bool {
         false
     }
@@ -106,6 +125,9 @@ impl<T: TypeSpec> TypeSpec for Nullable<T> {
     fn ty() -> Ty {
         T::ty()
     }
+    fn logical() -> Logical {
+        T::logical()
+    }
     fn nullable() -> bool {
         true
     }
@@ -145,6 +167,9 @@ pub struct Bool;
 impl TypeSpec for Bool {
     fn ty() -> Ty {
         Ty::Integer(Integer)
+    }
+    fn logical() -> Logical {
+        Logical::Bool
     }
 }
 

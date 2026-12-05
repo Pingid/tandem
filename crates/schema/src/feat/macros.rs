@@ -71,7 +71,7 @@ macro_rules! table {
                 fn push_columns(cols: &mut Vec<&'static str>) {
                     $( cols.push(stringify!($col)); )*
                 }
-                fn from_row(row: &$crate::rusqlite::Row<'_>) -> rusqlite::Result<Self::Out> {
+                fn from_row(row: &$crate::rusqlite::Row<'_>) -> $crate::rusqlite::Result<Self::Out> {
                     Ok(Row {
                         $( $col: <$col as Selection>::from_row(row)? ),*
                     })

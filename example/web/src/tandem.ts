@@ -3,12 +3,22 @@
 
 import { createSignal, onCleanup, type Accessor } from "solid-js";
 import type { Ops } from "../tandem/ops.gen.ts";
-import { useCollection as collection } from "../tandem/solid.ts";
-import { connect as connectWorker, type CollectionName, type Row, type Store } from "../tandem/store.ts";
+import { useCollection as collection, useQuery as query } from "../tandem/solid.ts";
+import {
+  connect as connectWorker,
+  type CollectionName,
+  type Row,
+  type Selected,
+  type Store,
+  type TableQuery,
+  type TableRow,
+} from "../tandem/store.ts";
 import type { Params } from "./worker.ts";
 
 export type { Media } from "../tandem/ops.gen.ts";
 export type Collection = CollectionName<Ops>;
+/** A `media` row as table queries see it. */
+export type MediaRow = TableRow<Ops, "media">;
 
 let store: Store<Ops> | undefined;
 
@@ -35,6 +45,15 @@ export function useCollection<K extends Collection>(
   say(`${local ? "watch" : "subscribe"} ${op}`);
   onCleanup(() => say(`unsubscribe ${op}`));
   return collection(useStore(), op, args, { local });
+}
+
+/** The Solid adapter's `useQuery` on `media`, with logging. */
+export function useMediaQuery<const S extends keyof MediaRow = keyof MediaRow>(
+  q: TableQuery<MediaRow, S>,
+): Accessor<readonly Selected<MediaRow, S>[]> {
+  say(`live media.query ${JSON.stringify(q)}`);
+  onCleanup(() => say("stop media.query"));
+  return query(useStore(), "media", q);
 }
 
 /** Ask the server for changes to synced tables, and log what came back. */

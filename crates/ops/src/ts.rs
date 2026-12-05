@@ -10,6 +10,7 @@
 //! |---|---|
 //! | `ops.gen.ts` | the app's `Ops` map and every arg/row/output type |
 //! | `store.ts` | `Store` (client in this thread) and `connect` (client in a Worker) |
+//! | `query.ts` | types for table queries (`store.query` / `store.live`) |
 //! | `worker.ts` | `serve`: the worker's side of `connect` |
 //! | `engine.ts`, `rpc.ts` | what those are built on; `rpc.ts` also suits the app's own workers |
 //! | `solid.ts`, `react.ts` | optional [`Adapter`]s |
@@ -42,6 +43,7 @@ impl Adapter {
 pub const CLIENT: &[(&str, &str)] = &[
     ("rpc.ts", include_str!("../ts/rpc.ts")),
     ("engine.ts", include_str!("../ts/engine.ts")),
+    ("query.ts", include_str!("../ts/query.ts")),
     ("store.ts", include_str!("../ts/store.ts")),
     ("worker.ts", include_str!("../ts/worker.ts")),
 ];
@@ -96,10 +98,10 @@ pub(crate) use imp::TsOps;
 
 #[cfg(feature = "ts")]
 mod imp {
-    use std::collections::HashSet;
-    use std::{any::TypeId, collections::HashMap};
+    use std::any::TypeId;
+    use std::collections::{BTreeMap, HashSet};
 
-    use tandem_schema::{Table, TableDef};
+    use tandem_schema::{Table, TableDef, Ty};
     use ts_rs::{Config, TS, TypeVisitor};
 
     const HEADER: &str = "// Generated from the app's `ops()` by tandem. Do not edit by hand.\n";
@@ -109,7 +111,9 @@ mod imp {
         decls: Decls,
         collections: Vec<String>,
         calls: Vec<String>,
-        sync: HashMap<String, Table>,
+        sync: BTreeMap<String, Table>,
+        /// Queryable tables: name -> row type.
+        tables: BTreeMap<String, String>,
     }
 
     impl TsOps {
@@ -119,6 +123,25 @@ mod imp {
                 self.sync.insert((&table.name).into(), table).is_none(),
                 "Duplicate tables"
             )
+        }
+
+        /// A table with a query op: its row type, from its columns.
+        pub fn table_query(&mut self, table: &Table) {
+            let fields: Vec<String> = table
+                .columns
+                .iter()
+                .map(|c| format!("{:?}: {}", c.name, column_ts(c)))
+                .collect();
+            let row = format!("{{ {} }}", fields.join("; "));
+            // Json columns' types refer to `JsonValue`: make sure it's declared.
+            if row.contains("JsonValue") {
+                self.decls.add::<serde_json::Value>();
+            }
+            assert!(
+                self.tables.insert(table.name.clone(), row).is_none(),
+                "table {:?} queryable twice",
+                table.name
+            );
         }
 
         pub fn collection<A: TS + 'static, R: TS + 'static>(&mut self, name: &str) {
@@ -146,8 +169,13 @@ mod imp {
         pub fn render(&self) -> String {
             // A type alias, not an interface: aliases get an implicit index
             // signature, so `Ops` satisfies the store's `Record<string, ...>` bound.
+            let tables: Vec<String> = self
+                .tables
+                .iter()
+                .map(|(name, row)| format!("    {name:?}: {{ row: {row} }};"))
+                .collect();
             format!(
-                "{HEADER}\n{}\nexport type Ops = {{\n  collections: {{\n{}\n  }};\n  calls: {{\n{}\n  }};\n}};\n",
+                "{HEADER}\n{}\nexport type Ops = {{\n  collections: {{\n{}\n  }};\n  calls: {{\n{}\n  }};\n  tables: {{\n{}\n  }};\n}};\n",
                 self.decls
                     .out
                     .iter()
@@ -155,7 +183,28 @@ mod imp {
                     .collect::<String>(),
                 self.collections.join("\n"),
                 self.calls.join("\n"),
+                tables.join("\n"),
             )
+        }
+    }
+
+    /// A column's TS type: from its marker when the schema recorded one, else
+    /// from how it's stored (and read: see `sql::to_json`).
+    fn column_ts(c: &tandem_schema::Column) -> String {
+        if let Some(ts) = &c.ts {
+            return ts.clone();
+        }
+        let base = match (c.logical, c.ty) {
+            (tandem_schema::Logical::Bool, _) => "boolean",
+            (tandem_schema::Logical::Json, _) => "JsonValue",
+            (_, Ty::Integer(_) | Ty::Real(_)) => "number",
+            (_, Ty::Text(_)) => "string",
+            (_, Ty::Blob(_)) => "Array<number>",
+        };
+        if c.nullable {
+            format!("{base} | null")
+        } else {
+            base.into()
         }
     }
 

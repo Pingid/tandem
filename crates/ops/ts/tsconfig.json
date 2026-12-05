@@ -15,5 +15,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "files": ["rpc.ts", "engine.ts", "store.ts", "worker.ts"]
+  "files": ["rpc.ts", "engine.ts", "query.ts", "store.ts", "worker.ts"]
 }

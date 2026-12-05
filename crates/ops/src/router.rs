@@ -9,7 +9,7 @@ use tandem_schema::Table;
 
 use crate::Ctx;
 use crate::Result;
-use crate::sql::Filter;
+use crate::sql::{Filter, Plan};
 use crate::wire::{ClientMsg, ServerMsg};
 
 /// Something that registers ops: `router.bundle(engine.sync::<Media>())`.
@@ -28,6 +28,9 @@ pub(crate) enum Kind {
     Query,
     Mutation,
     Collection(Locate),
+    /// Runs only against the client's cache, from untrusted args: a table
+    /// query. `dispatch` refuses it; the client can also watch it.
+    Local(Compile),
     Custom {
         prepare: Option<Prepare>,
         apply: Option<Apply>,
@@ -49,6 +52,9 @@ type Install = Box<dyn Fn(&Connection) -> Result<()> + Send + Sync>;
 
 /// Args -> the collection's table and filter, for the client's cache.
 pub(crate) type Locate = fn(&Ctx, Json) -> Result<(Table, Filter)>;
+
+/// Args -> the plan a local op reads with, for watching it.
+pub(crate) type Compile = fn(&Ctx, Json) -> Result<Plan>;
 
 /// Client side: fill in args from the local db before sending (a cursor, say).
 pub(crate) type Prepare = Box<dyn Fn(&Ctx, &Connection, Json) -> Result<Json> + Send + Sync>;
@@ -104,6 +110,14 @@ impl Router {
     /// Pure: no transport, no state beyond the db. Errors become `ServerMsg::Error`.
     pub fn dispatch(&self, cx: &Ctx, db: &Connection, msg: ClientMsg) -> ServerMsg {
         let id = msg.id;
+        if let Ok((_, e)) = self.entry(&msg.op)
+            && matches!(e.kind, Kind::Local(_))
+        {
+            return ServerMsg::Error {
+                id,
+                message: format!("{:?} runs only against the client's cache", msg.op),
+            };
+        }
         match self.run(cx, db, &msg.op, msg.args) {
             Ok(output) => ServerMsg::Reply { id, output },
             Err(e) => ServerMsg::Error {

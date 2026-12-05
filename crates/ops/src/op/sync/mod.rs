@@ -30,6 +30,7 @@ mod engine;
 pub use engine::*;
 
 mod query;
+pub use query::query_op;
 
 /// A table the engine syncs. Implemented by the app, once per table.
 pub trait SyncTable: TableDef + 'static {

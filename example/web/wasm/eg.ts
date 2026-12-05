@@ -35,6 +35,17 @@ console.log("local query", (await store.queryLocal("media.movies", {})).map((m) 
 const removed: boolean = await store.call("media.remove", { id: "nope" });
 console.log("remove unknown →", removed);
 
+// Table queries: typed by the generated row, run against the synced cache.
+await store.call("sync.pull", {});
+const shows = await store.query("media", {
+  select: ["title", "kind"],
+  where: { kind: { in: [0, 1] }, title: { like: "%e%" } },
+  orderBy: [{ kind: "desc" }, { title: "asc" }],
+  limit: 3,
+});
+const _narrowed: { title: string; kind: number }[] = shows;
+console.log("table query", shows);
+
 store.dispose();
 
 // Compile-time only (`deno check`): never called.
@@ -43,4 +54,25 @@ function _typeErrors(s: Store<Ops>) {
   s.subscribe("media.add", {});
   // @ts-expect-error: wrong args
   s.call("media.remove", { title: "x" });
+  // @ts-expect-error: not a queryable table
+  s.query("movies", {});
+  // @ts-expect-error: no such column
+  s.query("media", { select: ["name"] });
+  // @ts-expect-error: no such column in where
+  s.query("media", { where: { name: "x" } });
+  // @ts-expect-error: misspelt operator
+  s.query("media", { where: { kind: { gtt: 1 } } });
+  // @ts-expect-error: like is for text columns
+  s.query("media", { where: { kind: { like: "1%" } } });
+  // @ts-expect-error: wrong value type
+  s.query("media", { where: { title: 3 } });
+  // @ts-expect-error: not a direction
+  s.query("media", { orderBy: { title: "up" } });
+  void (async () => {
+    const [m] = await s.query("media", { select: ["title"] });
+    // @ts-expect-error: not selected
+    m!.kind;
+    const live = s.live("media", { select: ["id"] });
+    const _id: string | undefined = s.get(live)[0]?.id;
+  });
 }

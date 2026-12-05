@@ -27,6 +27,8 @@ pub fn ops() -> Router {
         .bundle(collection::<MyMedia>())
         // `sync.pull`: every row of `media` the user may see, kept current.
         .bundle(engine.sync::<Media>())
+        // `media.query`: typed queries over those rows, run on the client.
+        .bundle(engine.queries::<Media>())
 }
 
 /// The app's own tables, on both sides. The server then runs `ops().install(db)`.

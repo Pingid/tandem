@@ -4,7 +4,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 #[cfg(feature = "ts")]
 use crate::TsSpec;
-use crate::{SqlType, Ty, TypeSpec, rusqlite};
+use crate::{Logical, SqlType, Ty, TypeSpec, rusqlite};
 
 // ============================================================================
 // Json
@@ -14,6 +14,9 @@ pub struct Json<T = serde_json::Value>(PhantomData<T>);
 impl<T> TypeSpec for Json<T> {
     fn ty() -> Ty {
         Ty::TEXT
+    }
+    fn logical() -> Logical {
+        Logical::Json
     }
 }
 

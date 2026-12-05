@@ -16,6 +16,13 @@ pub struct Column {
     pub ty: Ty,
     pub nullable: bool,
     pub default: Option<String>,
+    /// How values cross into JSON. From the marker in `Table::column::<T>()`.
+    #[serde(default)]
+    pub logical: Logical,
+    /// The values' TypeScript type (`"string | null"`), from the marker's
+    /// `TsSpec`, when this crate's `ts` feature is on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ts: Option<String>,
 }
 
 // ============================================================================
@@ -31,13 +38,14 @@ impl Table {
         }
     }
 
-    pub fn column<T: TypeSpec>(mut self, name: impl Into<String>) -> Self {
-        // let (name, default) = column.meta();
+    pub fn column<T: TypeSpec + TsSpec>(mut self, name: impl Into<String>) -> Self {
         let v = Column {
             name: name.into(),
             default: T::default(),
             ty: T::ty(),
             nullable: T::nullable(),
+            logical: T::logical(),
+            ts: ts::<T>(),
         };
         self.columns.push(v);
         self
@@ -75,6 +83,8 @@ impl<'a, I: Into<Ty>> From<(&'a str, I)> for Column {
             ty: value.1.into(),
             nullable: false,
             default: None,
+            logical: Logical::Plain,
+            ts: None,
         }
     }
 }
@@ -106,5 +116,45 @@ where
 {
     fn from(value: [I; N]) -> Self {
         Key(value.into_iter().map(|x| x.into()).collect())
+    }
+}
+
+// ============================================================================
+// TypeScript
+// ============================================================================
+
+#[cfg(feature = "ts")]
+fn ts<T: TsSpec>() -> Option<String> {
+    // Integers cross into JS as JSON numbers, never BigInt.
+    let cfg = ts_rs::Config::new().with_large_int("number");
+    Some(<T::Ts as ts_rs::TS>::inline(&cfg))
+}
+
+#[cfg(not(feature = "ts"))]
+fn ts<T>() -> Option<String> {
+    None
+}
+
+#[cfg(all(test, feature = "ts", feature = "json"))]
+mod tests {
+    use crate::*;
+
+    #[test]
+    fn columns_know_their_logical_and_ts_types() {
+        let t = Table::new("t")
+            .column::<Integer>("n")
+            .column::<Bool>("b")
+            .column::<Nullable<Text>>("s")
+            .column::<Blob>("bytes")
+            .column::<Json>("j");
+        let ts = |c: &str| t.col(c).unwrap().ts.clone().unwrap();
+        assert_eq!(ts("n"), "number");
+        assert_eq!(ts("b"), "boolean");
+        assert_eq!(ts("s"), "string | null");
+        assert_eq!(ts("bytes"), "Array<number>");
+        assert!(ts("j").contains("JsonValue"), "{}", ts("j"));
+        assert_eq!(t.col("b").unwrap().logical, Logical::Bool);
+        assert_eq!(t.col("j").unwrap().logical, Logical::Json);
+        assert_eq!(t.col("s").unwrap().logical, Logical::Plain);
     }
 }

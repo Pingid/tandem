@@ -83,8 +83,8 @@ impl Op for Pull {
 // }
 
 #[derive(Clone)]
-struct Synced {
-    table: Table,
+pub(super) struct Synced {
+    pub(super) table: Table,
     scope: fn(&Ctx) -> Result<Filter>,
 }
 
@@ -144,7 +144,7 @@ impl SyncEngine {
             .on_install(move |db| install.install(db))
     }
 
-    fn tables(&self) -> Vec<Synced> {
+    pub(super) fn tables(&self) -> Vec<Synced> {
         self.tables.lock().unwrap().clone()
     }
 

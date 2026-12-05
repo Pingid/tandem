@@ -85,6 +85,35 @@ let ops = Router::new().bundle(engine.sync::<Media>());
 // Clients pull changes with `sync.pull`, which also runs after every mutation.
 ```
 
+### Query a synced table
+
+A synced table holds every row the user may see, so it can be queried on the
+client with no server round trip. Opt in per table:
+
+```rust
+let ops = Router::new()
+    .bundle(engine.sync::<Media>())
+    .bundle(engine.queries::<Media>()); // the local-only op "media.query"
+```
+
+The generated `Ops` then carries the table's row type (from its columns:
+`Bool` is `boolean`, `Nullable<Text>` is `string | null`, `Json<T>` is `T`),
+and the query is typed from it:
+
+```ts
+const movies = await store.query("media", {
+  select: ["title", "kind"],             // result: { title: string; kind: number }[]
+  where: { kind: { in: [0, 1] }, title: { like: "%alien%" } },
+  orderBy: [{ kind: "desc" }, { title: "asc" }],
+  limit: 25,
+});
+const live = store.live("media", { where: { kind: 0 } }); // a Sub, re-run by every pull
+```
+
+Operators: `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `notIn`, `like`, `isNull`,
+combined with `AND` / `OR` / `NOT`. The server refuses these ops: the query is
+compiled (columns checked, values bound) and run only against the client's cache.
+
 ## From JS
 
 `tandem::wasm` exports a `JsClient` class. The JS around it ships with tandem as

@@ -33,7 +33,6 @@ reset: boolean,
  * Only tables with changes.
  */
 tables: { [key in string]: Changes }, };
-export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 export type Changes = { 
 /**
  * Whole rows, new or changed.
@@ -43,6 +42,7 @@ rows: Array<{ [key in string]: JsonValue }>,
  * Primary keys (in pk column order) to delete: deleted, or out of scope now.
  */
 removed: Array<Array<JsonValue>>, };
+export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
 export type Ops = {
   collections: {
@@ -54,5 +54,8 @@ export type Ops = {
     "media.add": { args: AddMedia; output: null; mutation: true };
     "media.remove": { args: RemoveMedia; output: boolean; mutation: true };
     "sync.pull": { args: Pull; output: Pulled; mutation: false };
+  };
+  tables: {
+    "media": { row: { "id": string; "user_id": string; "kind": number; "title": string } };
   };
 };

@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
-import { log, pull, say, useCollection, useStore, type Collection } from "../tandem";
+import { log, pull, say, useCollection, useMediaQuery, useStore, type Collection, type MediaRow } from "../tandem";
+import type { TableQuery } from "../../tandem/store.ts";
 
 const users = ["alice", "bob"];
 
@@ -62,6 +63,8 @@ export const App = (props: { user: string }) => {
         <MediaPanel title="Synced (watch, no fetch)" op="media.mine" local />
       </div>
 
+      <QueryPanel />
+
       <EventLog />
     </main>
   );
@@ -101,6 +104,64 @@ const MediaPanel = (props: { title: string; op: Collection; removable?: boolean;
         </For>
       </ul>
     </Panel>
+  );
+};
+
+/**
+ * A live table query over the synced `media` rows: typed from the generated
+ * row type, run in the client's cache, re-run by every pull. Changing the
+ * inputs re-keys the inner component, which swaps the subscription.
+ */
+const QueryPanel = () => {
+  const [search, setSearch] = createSignal("");
+  const [kind, setKind] = createSignal<"any" | "0" | "1">("any");
+  const query = (): TableQuery<MediaRow, "title" | "kind"> => ({
+    select: ["title", "kind"],
+    where: {
+      ...(kind() === "any" ? {} : { kind: Number(kind()) }),
+      ...(search() ? { title: { like: `%${search()}%` } } : {}),
+    },
+    orderBy: { title: "asc" },
+  });
+
+  return (
+    <Panel title="Live query (media.query)" note="local, typed, re-run on pull">
+      <div class="mb-2 flex flex-wrap gap-2">
+        <input
+          placeholder="Title contains…"
+          value={search()}
+          onInput={(e) => setSearch(e.currentTarget.value)}
+          class="min-w-0 flex-1 rounded-md border border-zinc-300 bg-transparent px-3 py-1.5 dark:border-zinc-700"
+        />
+        <select
+          value={kind()}
+          onChange={(e) => setKind(e.currentTarget.value as "any" | "0" | "1")}
+          class="rounded-md border border-zinc-300 bg-transparent px-2 dark:border-zinc-700"
+        >
+          <option value="any">any kind</option>
+          <option value="0">movies</option>
+          <option value="1">shows</option>
+        </select>
+      </div>
+      <code class="mb-2 block font-mono text-xs break-all text-zinc-500">{JSON.stringify(query())}</code>
+      {/* One-item list keyed by the query: a new query mounts a new subscription. */}
+      <For each={[JSON.stringify(query())]}>{() => <QueryRows q={query()} />}</For>
+    </Panel>
+  );
+};
+
+const QueryRows = (props: { q: TableQuery<MediaRow, "title" | "kind"> }) => {
+  const rows = useMediaQuery(props.q);
+  return (
+    <ul class="-mx-2">
+      <For each={rows()} fallback={<li class="px-2 py-1 text-zinc-400">no matches</li>}>
+        {(m) => (
+          <li class="px-2 py-1">
+            {m.title} <span class="text-zinc-400">{m.kind ? "show" : "movie"}</span>
+          </li>
+        )}
+      </For>
+    </ul>
   );
 };
 

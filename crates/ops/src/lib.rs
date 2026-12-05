@@ -9,13 +9,15 @@ mod ctx;
 pub mod op;
 mod router;
 pub mod sql;
+pub mod table_query;
 pub mod ts;
 pub mod wire;
 
 pub use client::{Client, Event};
 pub use ctx::Ctx;
 pub use router::{Bundle, Router};
-pub use sql::Filter;
+pub use sql::{Filter, Plan};
+pub use table_query::TableQuery;
 
 pub type Result<T> = anyhow::Result<T>;
 

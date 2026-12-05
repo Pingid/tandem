@@ -11,16 +11,23 @@
 //   const sub = store.subscribe("media.mine", {});
 //   store.listen(sub, () => render(store.get(sub)));
 //   await store.call("media.add", { id, kind: 0, title: "Alien" });
+//
+//   // synced tables with `engine.queries::<T>()`: typed queries on the cache
+//   const movies = store.live("media", { select: ["title"], where: { kind: 0 }, orderBy: { title: "asc" } });
 
 import { Engine, type Backend, type BackendEvent, type ClientEvent, type ClientLike, type Transport } from "./engine.ts";
+import { queryOp, type Selected, type TableQuery } from "./query.ts";
 import { connect as rpc, disconnect, type Port } from "./rpc.ts";
 
 export { httpTransport, type Backend, type ClientEvent, type ClientLike, type Transport } from "./engine.ts";
+export type { Cond, Dir, OrderBy, Selected, TableQuery, Where } from "./query.ts";
 
 /** What every app's generated `Ops` looks like. */
 export type OpsShape = {
   collections: Record<string, { args: unknown; row: unknown }>;
   calls: Record<string, { args: unknown; output: unknown; mutation: boolean }>;
+  /** Synced tables with a query op (`engine.queries::<T>()`), by table name. */
+  tables: Record<string, { row: unknown }>;
 };
 
 /** A subscription id that remembers its row type. */
@@ -29,6 +36,8 @@ export type Sub<R> = number & { readonly __row?: R };
 export type CollectionName<O extends OpsShape> = keyof O["collections"] & string;
 export type CallName<O extends OpsShape> = keyof O["calls"] & string;
 export type Row<O extends OpsShape, K extends CollectionName<O>> = O["collections"][K]["row"];
+export type TableName<O extends OpsShape> = keyof O["tables"] & string;
+export type TableRow<O extends OpsShape, T extends TableName<O>> = O["tables"][T]["row"];
 
 const EMPTY: readonly never[] = Object.freeze([]);
 
@@ -90,6 +99,28 @@ export class Store<O extends OpsShape = OpsShape> {
   /** Run a query against the local cache. */
   async queryLocal<K extends CallName<O>>(op: K, args: O["calls"][K]["args"]): Promise<O["calls"][K]["output"]> {
     return (await this.#backend.queryLocal(op, args)) as O["calls"][K]["output"];
+  }
+
+  /**
+   * Query a synced table's rows in the local cache, once. `select` narrows
+   * the result type to those columns.
+   */
+  async query<T extends TableName<O>, const S extends keyof TableRow<O, T> = keyof TableRow<O, T>>(
+    table: T,
+    q: TableQuery<TableRow<O, T>, S> = {},
+  ): Promise<Selected<TableRow<O, T>, S>[]> {
+    return (await this.#backend.queryLocal(queryOp(table), q)) as Selected<TableRow<O, T>, S>[];
+  }
+
+  /**
+   * `query`, kept current: a subscription that re-runs whenever a pull
+   * writes to the table, and fires only when its own rows change.
+   */
+  live<T extends TableName<O>, const S extends keyof TableRow<O, T> = keyof TableRow<O, T>>(
+    table: T,
+    q: TableQuery<TableRow<O, T>, S> = {},
+  ): Sub<Selected<TableRow<O, T>, S>> {
+    return this.#open(queryOp(table), q, true);
   }
 
   /** Re-request every subscription and pull synced tables (reconnect, focus, ...). */
