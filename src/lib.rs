@@ -10,8 +10,7 @@
 //! - [`wasm`] ([`tandem_wasm`], feature `wasm`): the JS-facing client.
 //!
 //! ```ignore
-//! use tandem::op::{query, mutation, collection};
-//! use tandem::sync::SyncEngine;
+//! use tandem::op::{query, mutation, collection, SyncEngine};
 //!
 //! let engine = SyncEngine::new();
 //! let ops = tandem::Router::new()
@@ -23,9 +22,6 @@
 pub use tandem_ops::*;
 
 pub use tandem_schema as schema;
-
-#[cfg(feature = "sync")]
-pub use tandem_sync as sync;
 
 #[cfg(feature = "wasm")]
 pub use tandem_wasm as wasm;

@@ -6,7 +6,7 @@ mod table;
 mod types;
 
 pub use from::{Col, Param};
-pub use select::{select, Field, Selection};
+pub use select::{Field, Selection, select};
 pub use sql::Sql;
 pub use table::*;
 pub use types::*;

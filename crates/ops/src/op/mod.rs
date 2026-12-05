@@ -14,6 +14,9 @@ pub use collection::{Collection, collection};
 mod custom;
 pub use custom::Custom;
 
+mod sync;
+pub use sync::{SyncEngine, SyncTable};
+
 /// Anything callable by name. The args struct *is* the op.
 pub trait Op: Serialize + DeserializeOwned + 'static {
     /// Route key. Must be unique within a `Router`.

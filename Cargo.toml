@@ -14,15 +14,11 @@ name = "tandem"
 [dependencies]
 tandem-ops = { path = "crates/ops" }
 tandem-schema = { path = "crates/schema" }
-tandem-sync = { path = "crates/sync", optional = true }
 tandem-wasm = { path = "crates/wasm", optional = true }
 
 [features]
-default = ["sync"]
-# `tandem::sync`: SyncEngine, table sync over `sync.pull`.
-sync = ["dep:tandem-sync"]
 # `tandem::wasm`: the JS-facing client, for an app's own wasm crate. Compiles
 # to nothing off wasm32, so enabling it in a native build is harmless.
 wasm = ["dep:tandem-wasm"]
 # TypeScript generation (`Router::ts`).
-ts = ["tandem-ops/ts", "tandem-sync?/ts"]
+ts = ["tandem-ops/ts"]

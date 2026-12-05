@@ -3,10 +3,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use tandem::op::{Collection, Mutation, Op, Query, collection, mutation, query};
+use tandem::op::{
+    Collection, Mutation, Op, Query, SyncEngine, SyncTable, collection, mutation, query,
+};
 use tandem::rusqlite::{Connection, Transaction, params};
 use tandem::schema::{Integer, Sql, Table, TableDef, Text};
-use tandem::sync::{SyncEngine, SyncTable};
 use tandem::{Ctx, Filter, Result, Router};
 
 #[cfg(not(target_family = "wasm"))]

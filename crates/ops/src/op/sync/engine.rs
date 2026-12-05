@@ -27,20 +27,17 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
-use tandem_ops::op::{Custom, Op};
-use tandem_ops::rusqlite::types::Value as Sql;
-use tandem_ops::rusqlite::{Connection, OptionalExtension, params, params_from_iter};
-use tandem_ops::sql::{RawRow, delete_keys, key, quote, select, upsert};
-use tandem_ops::wire::ReqId;
-use tandem_ops::{Bundle, Client, Ctx, Filter, Result, Router};
+
 use tandem_schema::{Table, TableDef};
 
-/// A table the engine syncs. Implemented by the app, once per table.
-pub trait SyncTable: TableDef + 'static {
-    /// Which rows `cx` may see. Plain column predicates only: it also runs on
-    /// the tombstone table, which has the same columns and nothing else.
-    fn scope(cx: &Ctx) -> Result<Filter>;
-}
+use crate::op::{Custom, Op};
+use crate::rusqlite::types::Value as Sql;
+use crate::rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use crate::sql::{RawRow, delete_keys, key, quote, select, upsert};
+use crate::wire::ReqId;
+use crate::{Bundle, Client, Ctx, Filter, Result, Router};
+
+use super::SyncTable;
 
 /// The op every client calls. Args are filled in by the client from its cache.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -108,8 +105,12 @@ impl SyncEngine {
     /// router also brings the engine's op, `install` step and refetch hook.
     pub fn sync<T: SyncTable>(&self) -> impl Bundle + use<T> {
         let engine = self.clone();
-        move |router: Router| {
+        move |mut router: Router| {
             let table = T::table_def();
+
+            #[cfg(feature = "ts")]
+            router.ts.sync::<T>();
+
             {
                 let mut tables = engine.tables.lock().unwrap();
                 assert!(

@@ -2,10 +2,9 @@
 
 use std::marker::PhantomData;
 
-use rusqlite::Connection;
-
 use crate::op::Op;
 use crate::router::{Apply, Bundle, Kind, Prepare, Router};
+use crate::rusqlite::Connection;
 use crate::ts::MaybeTs;
 use crate::{Ctx, Result};
 

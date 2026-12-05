@@ -839,7 +839,6 @@ version = "0.1.0"
 dependencies = [
  "tandem-ops",
  "tandem-schema",
- "tandem-sync",
  "tandem-wasm",
 ]
 
@@ -885,18 +884,6 @@ version = "0.1.0"
 dependencies = [
  "rusqlite",
  "serde",
- "ts-rs",
-]
-
-[[package]]
-name = "tandem-sync"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "serde",
- "serde_json",
- "tandem-ops",
- "tandem-schema",
  "ts-rs",
 ]
 

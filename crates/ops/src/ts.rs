@@ -51,7 +51,12 @@ pub const CLIENT: &[(&str, &str)] = &[
 pub fn files(router: &crate::Router, adapters: &[Adapter]) -> Vec<(&'static str, String)> {
     let mut out = vec![("ops.gen.ts", router.ts())];
     out.extend(CLIENT.iter().map(|&(name, src)| (name, src.to_string())));
-    out.extend(adapters.iter().map(|a| a.file()).map(|(name, src)| (name, src.to_string())));
+    out.extend(
+        adapters
+            .iter()
+            .map(|a| a.file())
+            .map(|(name, src)| (name, src.to_string())),
+    );
     out
 }
 
@@ -91,9 +96,10 @@ pub(crate) use imp::TsOps;
 
 #[cfg(feature = "ts")]
 mod imp {
-    use std::any::TypeId;
     use std::collections::HashSet;
+    use std::{any::TypeId, collections::HashMap};
 
+    use tandem_schema::{Table, TableDef};
     use ts_rs::{Config, TS, TypeVisitor};
 
     const HEADER: &str = "// Generated from the app's `ops()` by tandem. Do not edit by hand.\n";
@@ -103,15 +109,27 @@ mod imp {
         decls: Decls,
         collections: Vec<String>,
         calls: Vec<String>,
+        sync: HashMap<String, Table>,
     }
 
     impl TsOps {
+        pub fn sync<T: TableDef + 'static>(&mut self) {
+            let table = T::table_def();
+            assert!(
+                self.sync.insert((&table.name).into(), table).is_none(),
+                "Duplicate tables"
+            )
+        }
+
         pub fn collection<A: TS + 'static, R: TS + 'static>(&mut self, name: &str) {
             self.decls.add::<A>();
             self.decls.add::<R>();
             let cfg = &self.decls.cfg;
-            self.collections
-                .push(format!("    {name:?}: {{ args: {}; row: {} }};", A::name(cfg), R::name(cfg)));
+            self.collections.push(format!(
+                "    {name:?}: {{ args: {}; row: {} }};",
+                A::name(cfg),
+                R::name(cfg)
+            ));
         }
 
         pub fn call<A: TS + 'static, O: TS + 'static>(&mut self, name: &str, mutation: bool) {
@@ -130,7 +148,11 @@ mod imp {
             // signature, so `Ops` satisfies the store's `Record<string, ...>` bound.
             format!(
                 "{HEADER}\n{}\nexport type Ops = {{\n  collections: {{\n{}\n  }};\n  calls: {{\n{}\n  }};\n}};\n",
-                self.decls.out.iter().map(|d| format!("{d}\n")).collect::<String>(),
+                self.decls
+                    .out
+                    .iter()
+                    .map(|d| format!("{d}\n"))
+                    .collect::<String>(),
                 self.collections.join("\n"),
                 self.calls.join("\n"),
             )
@@ -167,8 +189,11 @@ mod imp {
             // Primitives and containers (`Vec<Movie>`) have no declaration of
             // their own, but their dependencies (`Movie`) still do.
             if T::output_path().is_some() && self.names.insert(T::ident(&self.cfg)) {
-                let docs = T::docs().map(|d| format!("{}\n", d.trim_end())).unwrap_or_default();
-                self.out.push(format!("{docs}export {}", T::decl(&self.cfg)));
+                let docs = T::docs()
+                    .map(|d| format!("{}\n", d.trim_end()))
+                    .unwrap_or_default();
+                self.out
+                    .push(format!("{docs}export {}", T::decl(&self.cfg)));
             }
             T::visit_dependencies(self);
             // `Vec<Movie>` reports `Movie` as a generic, not a dependency.

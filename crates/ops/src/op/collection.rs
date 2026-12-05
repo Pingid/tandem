@@ -34,10 +34,12 @@ where
     |mut router: Router| {
         #[cfg(feature = "ts")]
         router.ts.collection::<C, C::Row>(C::NAME);
+
         let locate: Locate = |cx, args| {
             let c: C = serde_json::from_value(args)?;
             Ok((C::Row::table_def(), c.filter(cx)?))
         };
+
         router.add(C::NAME, Kind::Collection(locate), |cx, db, args| {
             let c: C = serde_json::from_value(args)?;
             let rows = select(db, &C::Row::table_def(), &c.filter(cx)?)?;
