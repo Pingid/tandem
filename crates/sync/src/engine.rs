@@ -26,7 +26,7 @@ use tandem_core::op::{HookedOp, Op, Query, query};
 use tandem_core::rusqlite::Connection;
 use tandem_core::sql::table_write::key_filter;
 use tandem_core::sql::{Filter, Plan, RawRow};
-use tandem_core::{Api, Ctx, Part, Result, Watch};
+use tandem_core::{Api, Ctx, Part, Result, Side, Watch};
 
 use super::changes::{self, ChangeSet, Scoped};
 use super::{OnDemandTable, SyncTable, clock, interest};
@@ -463,6 +463,7 @@ pub fn sync<T: SyncTable>(engine: &SyncEngine) -> impl Part + use<T> {
     let engine = engine.clone();
     move |mut api: Api| {
         let table = T::table_def();
+        api.register_table::<T>(Side::Both);
         api.claim_table(&table.name);
         {
             let mut tables = engine.tables.lock().unwrap();
@@ -497,6 +498,7 @@ pub fn on_demand<T: OnDemandTable>(engine: &SyncEngine) -> impl Part + use<T> {
     let engine = engine.clone();
     move |mut api: Api| {
         let table = T::table_def();
+        api.register_table::<T>(Side::Both);
         #[cfg(feature = "ts")]
         api.ts_types().table_get(&table);
         api.claim_table(&table.name);

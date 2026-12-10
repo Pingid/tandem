@@ -10,6 +10,7 @@ export type Change = { table: string, pk: Array<JsonValue>, col: string, value: 
  * Changes from `site`, up to its version `until`.
  */
 export type ChangeSet = { site: string, until: number, changes: Array<Change>, };
+export type Doc = { "id": string; "owner": string; "title": string; "body": string; "shared": boolean };
 /**
  * What a client wants of one on-demand table.
  */
@@ -108,7 +109,7 @@ export type Api = {
   };
   tables: {
     "docs": {
-      row: { "id": string; "owner": string; "title": string; "body": string; "shared": boolean };
+      row: Doc;
       insert: { "id": string; "owner": string; "title": string; "body": string; "shared"?: boolean };
       key: "id";
       query: false;
@@ -116,7 +117,7 @@ export type Api = {
       get: true;
     };
     "media": {
-      row: { "id": string; "user_id": string; "kind": number; "title": string };
+      row: Media;
       insert: { "id": string; "user_id"?: string; "kind": number; "title": string };
       key: "id";
       query: true;

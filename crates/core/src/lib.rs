@@ -12,7 +12,7 @@ pub mod sql;
 pub mod ts;
 pub mod wire;
 
-pub use api::{Api, Part, Watch};
+pub use api::{Api, Part, Side, Watch, server_table, table};
 pub use client::{Client, Event};
 pub use ctx::Ctx;
 pub use sql::{Filter, Plan, TableQuery, TableWrite, Written};

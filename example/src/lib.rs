@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use tandem::op::{Mutation, Op, Query, View, mutation, query, view};
 use tandem::rusqlite::{Connection, Transaction};
-use tandem::schema::{Sql, TableDef, table};
+use tandem::schema::{TableDef, table};
 use tandem::sync::{OnDemandTable, SyncEngine, SyncTable, on_demand, queries, sync, writes};
 use tandem::{Api, Ctx, Filter, Result};
 
@@ -39,13 +39,6 @@ pub fn api_with(engine: &SyncEngine) -> Api {
         // the ones it opens (`db.docs.get({ id })`), checked per row.
         .add(on_demand::<Doc>(engine))
         .add(writes::<Doc>(engine))
-}
-
-/// The app's own tables, on both sides. The server then runs `api().install(db)`.
-pub fn migrate(db: &Connection) -> Result<()> {
-    db.execute_batch(&Sql::create_table(&Media::table_def()))?;
-    db.execute_batch(&Sql::create_table(&Doc::table_def()))?;
-    Ok(())
 }
 
 table! {

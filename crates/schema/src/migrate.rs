@@ -79,6 +79,8 @@ pub enum MigrateError {
     /// `migrate` runs its own transaction, and needs foreign keys off outside
     /// it, so it can't run inside one.
     InTransaction,
+    /// What `migrate_with` ran after the tables failed; nothing was committed.
+    After(Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl fmt::Display for MigrateError {
@@ -95,6 +97,7 @@ impl fmt::Display for MigrateError {
                 write!(f, "migration would break foreign keys in {table:?}")
             }
             MigrateError::InTransaction => write!(f, "can't migrate inside a transaction"),
+            MigrateError::After(e) => write!(f, "after migrating: {e}"),
         }
     }
 }
@@ -104,6 +107,7 @@ impl std::error::Error for MigrateError {
         match self {
             MigrateError::Sql(e) => Some(e),
             MigrateError::Record(e) => Some(e),
+            MigrateError::After(e) => Some(&**e),
             _ => None,
         }
     }
@@ -146,6 +150,21 @@ impl Migrate {
     /// Not inside a transaction: it runs its own, with foreign keys off for
     /// its length (restored after, and checked before it commits).
     pub fn migrate(&self, db: &Connection) -> Result<Migration, MigrateError> {
+        self.migrate_with(db, |_| Ok::<(), rusqlite::Error>(()))
+    }
+
+    /// [`Migrate::migrate`], then `after` in the same transaction, before it
+    /// commits: for what hangs off the tables (sync's triggers, which a
+    /// rebuild drops). Other connections never see the tables migrated
+    /// without it. If `after` fails, nothing is committed.
+    pub fn migrate_with<E>(
+        &self,
+        db: &Connection,
+        after: impl FnOnce(&Connection) -> Result<(), E>,
+    ) -> Result<Migration, MigrateError>
+    where
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         let mut seen = HashSet::new();
         if let Some(t) = self.tables.iter().find(|t| !seen.insert(&t.name)) {
             return Err(MigrateError::DuplicateTable(t.name.clone()));
@@ -158,14 +177,21 @@ impl Migrate {
         if fks {
             db.pragma_update(None, "foreign_keys", false)?;
         }
-        let result = self.migrate_in(db);
+        let result = self.migrate_in(db, after);
         if fks {
             db.pragma_update(None, "foreign_keys", true)?;
         }
         result
     }
 
-    fn migrate_in(&self, db: &Connection) -> Result<Migration, MigrateError> {
+    fn migrate_in<E>(
+        &self,
+        db: &Connection,
+        after: impl FnOnce(&Connection) -> Result<(), E>,
+    ) -> Result<Migration, MigrateError>
+    where
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         // IMMEDIATE: take the write lock before reading the record, so two
         // processes starting at once migrate one after the other.
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
@@ -209,6 +235,8 @@ impl Migrate {
             .into_keys()
             .filter(|n| !declared.contains(n.as_str()))
             .collect();
+
+        after(&tx).map_err(|e| MigrateError::After(e.into()))?;
 
         if !m.is_empty() {
             let broken: Option<String> = tx
@@ -526,6 +554,39 @@ mod tests {
             .pragma_query_value(None, "foreign_keys", |r| r.get(0))
             .unwrap();
         assert!(fks, "foreign keys are back on");
+    }
+
+    #[test]
+    fn runs_after_in_its_transaction() {
+        let db = Connection::open_in_memory().unwrap();
+        let mut s = Migrate::new();
+        s.with_table(v1());
+
+        // A failing `after` takes the migration down with it.
+        let err = s
+            .migrate_with(&db, |tx| {
+                tx.execute_batch("CREATE TABLE extra (x)")?;
+                Err::<(), Box<dyn std::error::Error + Send + Sync>>("nope".into())
+            })
+            .unwrap_err();
+        assert!(matches!(err, MigrateError::After(_)), "{err}");
+        let tables: i64 = db
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE type = 'table'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tables, 0, "nothing committed");
+
+        s.migrate_with(&db, |tx| tx.execute_batch("CREATE TABLE extra (x)"))
+            .unwrap();
+        db.execute("INSERT INTO extra VALUES (1)", []).unwrap();
+        db.execute(
+            "INSERT INTO media (id, kind, title) VALUES ('a', 0, 'A')",
+            [],
+        )
+        .unwrap();
     }
 
     #[test]

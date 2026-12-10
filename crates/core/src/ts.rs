@@ -124,6 +124,8 @@ mod imp {
         calls: Vec<String>,
         /// Synced tables with a query or write op, by name.
         tables: BTreeMap<String, TableTs>,
+        /// Each client-side table's row type name, by table name.
+        rows: BTreeMap<String, String>,
     }
 
     impl TsOps {
@@ -147,7 +149,10 @@ mod imp {
         }
 
         fn table(&mut self, table: &Table, scope: Option<&str>) -> &mut TableTs {
-            let row = self.row(table, |_| false);
+            let row = match self.rows.get(&table.name) {
+                Some(name) => name.clone(),
+                None => self.row(table, |_| false),
+            };
             // An insert may leave out what gets filled in: by the database
             // (nullable, defaulted) or by the client (the scope).
             let insert = self.row(table, |c| {
@@ -175,19 +180,27 @@ mod imp {
                 })
         }
 
-        /// A view over `table`. Its row type is built from the table's
-        /// columns, as `tables` rows are, so the row needs no `TS` derive and
-        /// can't disagree with the table; it's declared as `row_name` (the
-        /// Rust row type's name), which apps import.
-        pub fn view<A: TS + 'static>(&mut self, name: &str, row_name: &str, table: &Table) {
-            self.decls.add::<A>();
+        /// A registered table's row type, built from its columns and
+        /// declared as `name` (its Rust type's name, which apps import).
+        /// Views and `tables` refer to it, so no row needs a `TS` derive,
+        /// and every type for one table agrees.
+        pub fn table_row(&mut self, name: &str, table: &Table) {
+            if self.rows.contains_key(&table.name) {
+                return;
+            }
             let row = self.row(table, |_| false);
             self.decls
-                .declare(row_name, format!("export type {row_name} = {row};"));
+                .declare(name, format!("export type {name} = {row};"));
+            self.rows.insert(table.name.clone(), name.to_string());
+        }
+
+        /// A view over `table`, which must be registered (`Api::register_table`).
+        pub fn view<A: TS + 'static>(&mut self, name: &str, table: &Table) {
+            self.decls.add::<A>();
+            let row = &self.rows[&table.name];
             let args = A::name(&self.decls.cfg);
-            self.views.push(format!(
-                "    {name:?}: {{ args: {args}; row: {row_name} }};"
-            ));
+            self.views
+                .push(format!("    {name:?}: {{ args: {args}; row: {row} }};"));
         }
 
         /// `table`'s row as a TS object type, `{ "id": string; ... }`, with

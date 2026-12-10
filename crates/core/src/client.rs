@@ -92,9 +92,10 @@ pub struct Client {
 }
 
 impl Client {
-    /// Runs `ops.install(&db)` (sync's clocks and triggers) on the cache first.
+    /// Sets up the cache first ([`Api::install_client`]): the app's tables
+    /// for this side, created or migrated, and sync's clocks and triggers.
     pub fn new(cx: Ctx, db: Connection, ops: Api) -> Result<Self> {
-        ops.install(&db)?;
+        ops.install_client(&db)?;
         Ok(Self {
             cx,
             db,

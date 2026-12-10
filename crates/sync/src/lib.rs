@@ -13,7 +13,7 @@
 //!     .add(sync::<Media>(&engine))     // the op "sync": push + pull
 //!     .add(queries::<Media>(&engine))  // "media.query": typed reads, local
 //!     .add(writes::<Media>(&engine));  // "media.write": typed writes, local
-//! ops.install(&db)?; // both sides: clock tables and triggers
+//! ops.install(&db)?; // the server: its tables, clock tables and triggers
 //! ```
 //!
 //! - **Any write syncs.** Triggers stamp every changed column with a hybrid

@@ -7,7 +7,7 @@
 use tandem::rusqlite::{Connection, params};
 use tandem::sync::SyncEngine;
 use tandem::ts::Adapter;
-use tandem_example::{api_with, migrate, start_server};
+use tandem_example::{api_with, start_server};
 
 /// The web demo's copy of the JS client plus its `api.gen.ts`. Committed, so
 /// a fresh checkout type-checks; a test keeps it current.
@@ -21,7 +21,8 @@ async fn main() {
     tandem::ts::write(TS_DIR, &api, TS_ADAPTERS).unwrap();
 
     let db = Connection::open_in_memory().unwrap();
-    migrate(&db).unwrap();
+    // Creates or migrates `media` and `docs` (registered by their parts),
+    // then sync's clocks and triggers.
     api.install(&db).unwrap();
     seed(&db);
 

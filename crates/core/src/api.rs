@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use rusqlite::Connection;
-use tandem_schema::Table;
+use tandem_schema::{Migrate, Migration, Table, TableDef};
 
 use crate::Ctx;
 use crate::Result;
@@ -17,11 +17,38 @@ use crate::wire::{ClientMsg, ServerMsg};
 /// Closures `FnOnce(Api) -> Api` are parts too.
 pub trait Part {
     fn add_to(self, api: Api) -> Api;
+
+    fn and<P>(self, p: P) -> Parts<Self, P>
+    where
+        Self: Sized,
+    {
+        Parts(self, p)
+    }
 }
 
 impl<F: FnOnce(Api) -> Api> Part for F {
     fn add_to(self, api: Api) -> Api {
         self(api)
+    }
+}
+
+pub struct Parts<A = (), B = ()>(A, B);
+
+impl<A, B> Parts<A, B> {
+    pub fn and<C>(self, p: C) -> Parts<Parts<A, B>, C> {
+        Parts(self, p)
+    }
+}
+
+impl Part for Parts<(), ()> {
+    fn add_to(self, api: Api) -> Api {
+        api
+    }
+}
+
+impl<A: Part, B: Part> Part for Parts<A, B> {
+    fn add_to(self, api: Api) -> Api {
+        self.1.add_to(self.0.add_to(api))
     }
 }
 
@@ -100,6 +127,8 @@ impl Watch {
 #[derive(Default)]
 pub struct Api {
     ops: HashMap<String, Entry>,
+    /// The app's tables, in registration order: what `install` migrates.
+    tables: Vec<(Table, Side)>,
     installs: Vec<Install>,
     /// Tables a part keeps current itself (sync): the client never
     /// overwrites them from a view fetch, which could clobber local
@@ -110,9 +139,70 @@ pub struct Api {
     pub(crate) ts: crate::ts::TsOps,
 }
 
+/// Which databases a registered table lives in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// The server's and every client's: what parts register (a synced
+    /// table's rows, a view's cache), and what queries and mutations, which
+    /// run on either side, read.
+    Both,
+    /// The server's only: never created in a client's cache, nor typed in TS.
+    Server,
+}
+
 impl Api {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Register table `T` on both sides: `install` creates and migrates it.
+    /// Parts register the tables they use (`sync::<T>`, `view::<C>`), so
+    /// this is for tables only your own SQL touches.
+    pub fn table<T: TableDef + 'static>(mut self) -> Self {
+        self.register_table::<T>(Side::Both);
+        self
+    }
+
+    /// Register table `T` on the server only (sessions, an audit log).
+    pub fn server_table<T: TableDef + 'static>(mut self) -> Self {
+        self.register_table::<T>(Side::Server);
+        self
+    }
+
+    /// For parts: register the table they use. Again is fine, so parts over
+    /// one table (`sync` and `writes`) needn't coordinate; `Both` wins over
+    /// `Server`. Panics if a table of that name was registered differently.
+    pub fn register_table<T: TableDef + 'static>(&mut self, side: Side) {
+        let table = T::table_def();
+        let both = match self.tables.iter_mut().find(|(t, _)| t.name == table.name) {
+            Some((have, have_side)) => {
+                assert!(
+                    *have == table,
+                    "table {:?} registered twice, differently:\n{have:?}\n{table:?}",
+                    table.name
+                );
+                if side == Side::Both {
+                    *have_side = Side::Both;
+                }
+                *have_side == Side::Both
+            }
+            None => {
+                self.tables.push((table.clone(), side));
+                side == Side::Both
+            }
+        };
+        // Clients see `Both` tables: give each its named row type.
+        #[cfg(feature = "ts")]
+        if both {
+            self.ts.table_row(crate::ts::short_name::<T>(), &table);
+        }
+        #[cfg(not(feature = "ts"))]
+        let _ = both;
+    }
+
+    /// The registered tables, in registration order.
+    pub fn tables(&self) -> impl Iterator<Item = (&Table, Side)> {
+        self.tables.iter().map(|(t, s)| (t, *s))
     }
 
     /// Register everything a [`Part`] provides.
@@ -182,15 +272,29 @@ impl Api {
         self
     }
 
-    /// Run every part's setup (sync's tables and triggers), in one
-    /// transaction: other connections never see half of it (say, a trigger
-    /// dropped and not yet recreated, missing their writes). After the app's
-    /// own migrations.
-    pub fn install(&self, db: &Connection) -> Result<()> {
-        let tx = crate::sql::write_tx(db)?;
-        self.installs.iter().try_for_each(|f| f(&tx))?;
-        tx.commit()?;
-        Ok(())
+    /// Set up the server's database: create or migrate every registered
+    /// table, then run every part's setup (sync's clocks and triggers), all
+    /// in one transaction. Other connections never see half of it, such as
+    /// a rebuilt table whose sync triggers aren't back yet, missing their
+    /// writes. Not inside a transaction (see [`Migrate::migrate`]).
+    pub fn install(&self, db: &Connection) -> Result<Migration> {
+        self.install_on(db, true)
+    }
+
+    /// [`Api::install`] for a client's cache: only [`Side::Both`] tables.
+    /// [`Client::new`](crate::Client::new) runs it.
+    pub fn install_client(&self, db: &Connection) -> Result<Migration> {
+        self.install_on(db, false)
+    }
+
+    fn install_on(&self, db: &Connection, server: bool) -> Result<Migration> {
+        let mut m = Migrate::new();
+        for (t, side) in &self.tables {
+            if server || *side == Side::Both {
+                m.with_table(t.clone());
+            }
+        }
+        Ok(m.migrate_with(db, |tx| self.installs.iter().try_for_each(|f| f(tx)))?)
     }
 
     /// Every op's types plus an `Ops` map, as one TS module.
@@ -259,5 +363,20 @@ impl Api {
         );
         assert!(prev.is_none(), "op {name:?} registered twice");
         self
+    }
+}
+
+/// Register table `T` on both sides: `install` creates and migrates it.
+/// Parts register the tables they use (`sync::<T>`, `view::<C>`), so
+/// this is for tables only your own SQL touches.
+pub fn table<T: TableDef + 'static>() -> impl Part {
+    |api: Api| api.table::<T>()
+}
+
+/// Register table `T` on the server only (sessions, an audit log).
+pub fn server_table<T: TableDef + 'static>() -> impl Part {
+    |mut api: Api| {
+        api.register_table::<T>(Side::Server);
+        api
     }
 }

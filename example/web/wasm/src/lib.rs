@@ -30,8 +30,7 @@ pub async fn open(
     } else {
         tandem::wasm::memory()?
     };
-    tandem_example::migrate(&db).map_err(js_err)?;
-
+    // Creates or migrates the cache's tables, from the api.
     let client = Client::new(Ctx::new().with(User(user)), db, tandem_example::api()).map_err(js_err)?;
     Ok(JsClient::new(client))
 }

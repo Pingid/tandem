@@ -8,7 +8,7 @@
 use serde::{Serialize, de::DeserializeOwned};
 use tandem_schema::TableDef;
 
-use crate::api::{Api, Kind, Locate, Part};
+use crate::api::{Api, Kind, Locate, Part, Side};
 use crate::op::Op;
 use crate::sql::{Filter, select};
 use crate::ts::MaybeTs;
@@ -31,12 +31,10 @@ pub trait View: Op<Output = Vec<Self::Row>> {
 /// The row needs no `TS` derive: its TS type comes from its table definition.
 pub fn view<C: View + MaybeTs>() -> impl Part {
     |mut api: Api| {
+        // The server reads it, the client caches it.
+        api.register_table::<C::Row>(Side::Both);
         #[cfg(feature = "ts")]
-        api.ts.view::<C>(
-            C::NAME,
-            crate::ts::short_name::<C::Row>(),
-            &C::Row::table_def(),
-        );
+        api.ts.view::<C>(C::NAME, &C::Row::table_def());
 
         let locate: Locate = |cx, args| {
             let c: C = serde_json::from_value(args)?;

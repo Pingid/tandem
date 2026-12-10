@@ -70,7 +70,7 @@ pub fn api() -> Api {
 
 ```rust
 let api = api();
-api.install(&db)?; // after your migrations: sync's clocks and triggers
+api.install(&db)?; // creates or migrates its tables (`media`), then sync's clocks and triggers
 
 // per request, after auth:
 let cx = Ctx::new().with(User(user_id));
@@ -83,7 +83,7 @@ let reply = api.dispatch(&cx, &db, msg); // ClientMsg in, ServerMsg out
 #[wasm_bindgen]
 pub async fn open(user: String) -> Result<JsClient, JsError> {
     let db = tandem::wasm::opfs(&format!("media-{user}")).await?;
-    app::migrate(&db).map_err(js_err)?;
+    // `Client::new` creates or migrates the cache's tables, like `install`.
     let client = Client::new(Ctx::new().with(User(user)), db, app::api()).map_err(js_err)?;
     Ok(JsClient::new(client))
 }
