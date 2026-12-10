@@ -15,5 +15,5 @@
     "noEmit": true,
     "skipLibCheck": true
   },
-  "files": ["rpc.ts", "channel.ts", "host.ts", "query.ts", "client.ts", "worker.ts"]
+  "files": ["rpc.ts", "channel.ts", "host.ts", "query.ts", "client.ts", "worker.ts", "sql.check.ts"]
 }

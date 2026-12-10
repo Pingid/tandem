@@ -23,7 +23,11 @@ pub async fn open(
     user: String,
     #[wasm_bindgen(unchecked_param_type = "{ persist?: boolean }")] options: JsValue,
 ) -> Result<JsClient, JsError> {
-    let opts: Options = if options.is_undefined() { Options::default() } else { from_js(options)? };
+    let opts: Options = if options.is_undefined() {
+        Options::default()
+    } else {
+        from_js(options)?
+    };
 
     let db = if opts.persist {
         tandem::wasm::opfs(&format!("media-{user}")).await?
@@ -31,6 +35,7 @@ pub async fn open(
         tandem::wasm::memory()?
     };
     // Creates or migrates the cache's tables, from the api.
-    let client = Client::new(Ctx::new().with(User(user)), db, tandem_example::api()).map_err(js_err)?;
+    let client =
+        Client::new(Ctx::new().with(User(user)), db, tandem_example::api()).map_err(js_err)?;
     Ok(JsClient::new(client))
 }

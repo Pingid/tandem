@@ -57,7 +57,9 @@ pub async fn opfs(name: &str) -> Result<Connection, JsError> {
         .vfs_name(&vfs)
         .directory(&format!(".tandem/{name}"))
         .build();
-    sahpool::install::<WasmOsCallback>(&cfg, false).await.map_err(js_err)?;
+    sahpool::install::<WasmOsCallback>(&cfg, false)
+        .await
+        .map_err(js_err)?;
     Connection::open_with_flags_and_vfs(format!("/{name}.db"), OpenFlags::default(), vfs.as_str())
         .map_err(js_err)
 }
@@ -76,7 +78,8 @@ pub fn js_err(e: impl std::fmt::Display) -> JsError {
 
 /// `json_compatible`: maps become plain objects, so results look like the JSON.
 pub fn to_js<T: Serialize + ?Sized>(v: &T) -> Result<JsValue, JsError> {
-    v.serialize(&serde_wasm_bindgen::Serializer::json_compatible()).map_err(js_err)
+    v.serialize(&serde_wasm_bindgen::Serializer::json_compatible())
+        .map_err(js_err)
 }
 
 pub fn from_js<T: DeserializeOwned>(v: JsValue) -> Result<T, JsError> {

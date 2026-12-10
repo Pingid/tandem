@@ -14,7 +14,7 @@ use tandem_schema::TableDef;
 
 use crate::api::{Api, Kind};
 use crate::op::{Mutation, Op, Query, View};
-use crate::sql::{self, Plan, RawRow};
+use crate::sql::{self, Plan, RawRow, Read};
 use crate::wire::{ClientMsg, ReqId, ServerMsg};
 use crate::{Ctx, Result};
 
@@ -50,8 +50,8 @@ type Decode = fn(Vec<RawRow>) -> Result<Box<dyn Any>>;
 struct SubState {
     op: String,
     args: serde_json::Value,
-    /// What it reads: a view's table and filter, or a table query.
-    plan: Plan,
+    /// What it reads: a view's table and filter, a table query, or SQL.
+    read: Read,
     /// Last rows seen, for change detection.
     raw: Vec<RawRow>,
     /// The same rows as `Vec<C::Row>`, so `get` can hand out a stable `&[Row]`.
@@ -120,7 +120,7 @@ impl Client {
         let id = self.add_sub(
             C::NAME,
             args,
-            Plan::all(C::Row::table_def(), c.filter(&self.cx)?),
+            Plan::all(C::Row::table_def(), c.filter(&self.cx)?).into(),
             decode,
             true,
         )?;
@@ -138,7 +138,7 @@ impl Client {
         let id = self.add_sub(
             C::NAME,
             args,
-            Plan::all(C::Row::table_def(), c.filter(&self.cx)?),
+            Plan::all(C::Row::table_def(), c.filter(&self.cx)?).into(),
             decode,
             false,
         )?;
@@ -209,18 +209,20 @@ impl Client {
 
     fn sub_raw(&mut self, op: &str, args: serde_json::Value, fetch: bool) -> Result<SubId> {
         let (name, entry) = self.ops.entry(op)?;
-        let (plan, remote, hooked) = match &entry.kind {
+        let (read, remote, hooked) = match &entry.kind {
             Kind::View(locate) => {
                 let (table, filter) = locate(&self.cx, args.clone())?;
-                (Plan::all(table, filter), fetch, false)
+                (Plan::all(table, filter).into(), fetch, false)
             }
-            Kind::Local { compile, watch } => {
-                (compile(&self.cx, args.clone())?, false, watch.is_some())
-            }
+            Kind::Local { compile, watch } => (
+                compile(&self.cx, &self.db, args.clone())?,
+                false,
+                watch.is_some(),
+            ),
             _ => anyhow::bail!("{op:?} is not a view or a local read"),
         };
         let decode: Decode = |raw| Ok(Box::new(raw) as Box<dyn Any>);
-        let id = self.add_sub(name, args.clone(), plan, decode, remote)?;
+        let id = self.add_sub(name, args.clone(), read, decode, remote)?;
         // Tell the part what's watched (cached rows show at once), and
         // fetch soon if it asks.
         if hooked {
@@ -328,12 +330,14 @@ impl Client {
                     Err(message) => self.events.push_back(Event::Error { sub, message }),
                     Ok(output) => {
                         let rows: Vec<RawRow> = serde_json::from_value(output)?;
+                        // Only views fetch: they read one table.
+                        let plan = s.read.plan().expect("a fetched subscription is a view");
                         // A claimed table is its part's (sync): a fetch's rows
                         // could be older than local writes, and its deletes untracked.
-                        if !self.ops.is_claimed(&s.plan.table.name) {
-                            sql::reconcile(&self.db, &s.plan.table, &s.plan.filter, &rows)?;
+                        if !self.ops.is_claimed(&plan.table.name) {
+                            sql::reconcile(&self.db, &plan.table, &plan.filter, &rows)?;
                         }
-                        let table = s.plan.table.name.clone();
+                        let table = plan.table.name.clone();
                         self.refresh_local(&table)?;
                     }
                 }
@@ -384,22 +388,25 @@ impl Client {
         &mut self,
         op: impl Into<String>,
         args: serde_json::Value,
-        plan: Plan,
+        read: Read,
         decode: Decode,
         remote: bool,
     ) -> Result<SubId> {
         // Views over a claimed table read the cache: its part keeps it current.
-        let remote = remote && !self.ops.is_claimed(&plan.table.name);
+        let remote = remote
+            && read
+                .plan()
+                .is_some_and(|p| !self.ops.is_claimed(&p.table.name));
         let op = op.into();
         let id = self.next();
-        let raw = plan.run(&self.db)?;
+        let raw = read.run(&self.db)?;
         let snapshot = decode(raw.clone())?;
         self.subs.insert(
             id,
             SubState {
                 op: op.clone(),
                 args: args.clone(),
-                plan,
+                read,
                 raw,
                 snapshot,
                 decode,
@@ -491,12 +498,8 @@ impl Client {
     /// Re-run every subscription on `table` against the cache; notify the changed ones.
     /// This is what makes one fetch update every view of the same rows.
     fn refresh_local(&mut self, table: &str) -> Result<()> {
-        for (id, s) in self
-            .subs
-            .iter_mut()
-            .filter(|(_, s)| s.plan.table.name == table)
-        {
-            let raw = s.plan.run(&self.db)?;
+        for (id, s) in self.subs.iter_mut().filter(|(_, s)| s.read.reads(table)) {
+            let raw = s.read.run(&self.db)?;
             if raw != s.raw {
                 s.snapshot = (s.decode)(raw.clone())?;
                 s.raw = raw;

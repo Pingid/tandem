@@ -7,7 +7,7 @@ use tandem::op::{Mutation, Op, Query, View, mutation, query, view};
 use tandem::rusqlite::{Connection, Transaction};
 use tandem::schema::{TableDef, table};
 use tandem::sync::{OnDemandTable, SyncEngine, SyncTable, on_demand, queries, sync, writes};
-use tandem::{Api, Ctx, Filter, Result};
+use tandem::{Api, Ctx, Filter, Result, sql};
 
 #[cfg(not(target_family = "wasm"))]
 mod server;
@@ -39,6 +39,8 @@ pub fn api_with(engine: &SyncEngine) -> Api {
         // the ones it opens (`db.docs.get({ id })`), checked per row.
         .add(on_demand::<Doc>(engine))
         .add(writes::<Doc>(engine))
+        // `db.sql`: any read-only SQL over the client's cache, once or live.
+        .add(sql())
 }
 
 table! {

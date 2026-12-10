@@ -126,6 +126,8 @@ mod imp {
         tables: BTreeMap<String, TableTs>,
         /// Each client-side table's row type name, by table name.
         rows: BTreeMap<String, String>,
+        /// The api has [`crate::sql`]: `db.sql` in JS.
+        pub(crate) sql: bool,
     }
 
     impl TsOps {
@@ -247,7 +249,7 @@ mod imp {
                 })
                 .collect();
             format!(
-                "{HEADER}\n{}\nexport type Api = {{\n  views: {{\n{}\n  }};\n  calls: {{\n{}\n  }};\n  tables: {{\n{}\n  }};\n}};\n",
+                "{HEADER}\n{}\nexport type Api = {{\n  views: {{\n{}\n  }};\n  calls: {{\n{}\n  }};\n  tables: {{\n{}\n  }};\n  sql: {};\n}};\n",
                 {
                     let mut decls: Vec<_> = self.decls.out.iter().collect();
                     decls.sort();
@@ -259,6 +261,7 @@ mod imp {
                 self.views.join("\n"),
                 self.calls.join("\n"),
                 tables.join("\n"),
+                self.sql,
             )
         }
     }

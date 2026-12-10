@@ -21,6 +21,9 @@ pub use tandem_schema::Filter;
 mod plan;
 pub use plan::{Dir, Plan};
 
+mod read;
+pub use read::{Read, SqlRead};
+
 pub mod table_query;
 pub use table_query::TableQuery;
 
@@ -93,7 +96,7 @@ pub fn select(db: &Connection, t: &Table, f: &Filter) -> Result<Vec<RawRow>> {
 
 /// Delete rows by primary key values (in `t.pk` order).
 pub fn delete_keys(db: &Connection, t: &Table, keys: &[Vec<Json>]) -> Result<()> {
-    let where_pk = t.pk.0.iter().map(|c| format!("{} = ?", quote(c)));
+    let where_pk = t.pk.0.iter().map(|c| format!("{} IS ?", quote(c)));
     let mut stmt = db.prepare(&format!(
         "DELETE FROM {} WHERE {}",
         quote(&t.name),

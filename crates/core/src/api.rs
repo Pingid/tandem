@@ -10,7 +10,7 @@ use tandem_schema::{Migrate, Migration, Table, TableDef};
 
 use crate::Ctx;
 use crate::Result;
-use crate::sql::{Filter, Plan};
+use crate::sql::{Filter, Plan, Read, SqlRead};
 use crate::wire::{ClientMsg, ServerMsg};
 
 /// Something that registers ops: `api.add(sync::<Media>(&engine))`.
@@ -89,7 +89,8 @@ type Install = Box<dyn Fn(&Connection) -> Result<()> + Send + Sync>;
 pub(crate) type Locate = fn(&Ctx, Json) -> Result<(Table, Filter)>;
 
 /// Args -> the plan a local read runs, for running and watching it.
-pub(crate) type Compile = Arc<dyn Fn(&Ctx, Json) -> Result<Plan> + Send + Sync>;
+/// A local read's args to what it runs, against the cache it runs on.
+pub(crate) type Compile = Arc<dyn Fn(&Ctx, &Connection, Json) -> Result<Read> + Send + Sync>;
 
 /// Client side: fill in args from the local db before sending (a cursor, say).
 pub(crate) type Prepare = Box<dyn Fn(&Ctx, &Connection, Json) -> Result<Json> + Send + Sync>;
@@ -233,10 +234,14 @@ impl Api {
         compile: impl Fn(&Ctx, Json) -> Result<Plan> + Send + Sync + 'static,
         watch: Option<Watch>,
     ) -> Self {
-        let compile: Compile = Arc::new(compile);
+        let compile: Compile = Arc::new(move |cx, _, args| compile(cx, args).map(Read::from));
+        self.local(name, compile, watch)
+    }
+
+    fn local(self, name: impl Into<String>, compile: Compile, watch: Option<Watch>) -> Self {
         let run = compile.clone();
         self.insert_op(name, Kind::Local { compile, watch }, move |cx, db, args| {
-            Ok(serde_json::to_value(run(cx, args)?.run(db)?)?)
+            Ok(serde_json::to_value(run(cx, db, args)?.run(db)?)?)
         })
     }
 
@@ -371,6 +376,43 @@ impl Api {
 /// this is for tables only your own SQL touches.
 pub fn table<T: TableDef + 'static>() -> impl Part {
     |api: Api| api.table::<T>()
+}
+
+/// The name of [`sql`]'s op.
+pub const SQL_OP: &str = "sql";
+
+/// Any read-only SQL against the client's cache, from JS:
+///
+/// ```ts
+/// const rows = await db.sql<{ title: string; n: number }>`
+///   SELECT m.title, count(*) AS n FROM media m JOIN plays p ON p.media_id = m.id
+///   WHERE m.kind = ${kind} GROUP BY m.id`;
+/// using live = db.sql.live`SELECT title FROM media ORDER BY title`;
+/// ```
+///
+/// A live one re-runs when any table it reads changes (joins, views and
+/// subqueries included). Only a single read-only statement is accepted (see
+/// [`SqlRead::new`]). The op is local-only: the server refuses it, and the
+/// cache holds only rows sync lets this user see.
+pub fn sql() -> impl Part {
+    #[cfg_attr(not(feature = "ts"), allow(unused_mut))]
+    |mut api: Api| {
+        #[cfg(feature = "ts")]
+        {
+            api.ts.sql = true;
+        }
+        #[derive(serde::Deserialize)]
+        struct Args {
+            sql: String,
+            #[serde(default)]
+            params: Vec<Json>,
+        }
+        let compile: Compile = Arc::new(|_, db, args| {
+            let a: Args = serde_json::from_value(args)?;
+            Ok(SqlRead::new(db, a.sql, a.params)?.into())
+        });
+        api.local(SQL_OP, compile, None)
+    }
 }
 
 /// Register table `T` on the server only (sessions, an audit log).

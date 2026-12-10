@@ -129,4 +129,5 @@ export type Api = {
       get: false;
     };
   };
+  sql: true;
 };

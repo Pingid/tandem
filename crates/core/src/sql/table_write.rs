@@ -164,12 +164,13 @@ fn check_row(t: &Table, row: &RawRow) -> Result<Vec<Json>> {
     Ok(pk)
 }
 
-/// `"a" = ? AND "b" = ?` for a primary key's values.
+/// `"a" IS ? AND "b" IS ?` for a primary key's values: `IS`, not `=`, so a NULL
+/// in the key (a nullable scope column, for shared rows) matches itself.
 pub fn key_filter(t: &Table, pk: &[Json]) -> Filter {
     let sql =
         t.pk.0
             .iter()
-            .map(|c| format!("{} = ?", quote(c)))
+            .map(|c| format!("{} IS ?", quote(c)))
             .collect::<Vec<_>>()
             .join(" AND ");
     let params =

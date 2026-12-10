@@ -10,6 +10,7 @@
 //   await db.media.insert({ id, kind: 0, title: "Alien" });
 //   await db.media.update({ id }, { title: "Alien³" });
 //   await db.call("media.add", { ... });             // an op on the server
+//   const rows = await db.sql<{ n: number }>`SELECT count(*) AS n FROM media WHERE kind = ${kind}`;
 //   db.refresh();                                    // now, rather than in the background
 
 import { Host, type Backend, type BackendEvent, type ClientEvent, type ClientLike, type Transport } from "./host.ts";
@@ -35,6 +36,8 @@ export type ApiShape = {
   calls: Record<string, { args: unknown; output: unknown; mutation: boolean }>;
   /** Synced tables with a query op (`engine.queries`) or a write op (`engine.writes`), by name. */
   tables: Record<string, { row: unknown; insert: unknown; key: string; query: boolean; write: boolean; get: boolean }>;
+  /** Whether the api has `tandem::sql()`: `db.sql`. */
+  sql: boolean;
 };
 
 export type ViewName<O extends ApiShape> = keyof O["views"] & string;
@@ -135,8 +138,40 @@ type TableOps<O extends ApiShape, T extends AnyTable<O>> = (O["tables"][T]["get"
 /** `db.media`, `db.people`, ...: one object per synced table. */
 export type Tables<O extends ApiShape> = { readonly [T in AnyTable<O>]: TableOps<O, T> };
 
-/** What `open` returns: the client's methods, plus one property per synced table. */
-export type Client<O extends ApiShape = ApiShape> = ClientCore<O> & Tables<O>;
+// ---- sql ---------------------------------------------------------------------------
+
+/** The op `tandem::sql()` adds. */
+export const SQL_OP = "sql";
+
+/** A parameter: arrays and objects bind as JSON text, booleans as 1/0. */
+export type SqlValue = string | number | boolean | null | readonly unknown[] | { readonly [k: string]: unknown };
+
+/**
+ * Any read-only SQL against the client's own SQLite, as a tagged template:
+ * each `${value}` is a bound parameter, never spliced into the text. Rows are
+ * objects by column name, with values as SQLite holds them (booleans 0/1,
+ * JSON columns as text). `R` is yours to state: nothing checks it.
+ *
+ *   const rows = await db.sql<{ title: string }>`SELECT title FROM media WHERE kind = ${kind}`;
+ *   using live = db.sql.live<{ title: string }>`SELECT title FROM media ORDER BY title`;
+ */
+export type Sql = {
+  /** The rows, once. */
+  <R = Record<string, unknown>>(strings: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>;
+  /** The rows, kept current: re-run whenever a table the query reads changes. */
+  live<R = Record<string, unknown>>(strings: TemplateStringsArray, ...values: SqlValue[]): Live<R>;
+};
+
+/** The op's args: the text with `?1`, `?2`, ... for the values. */
+export const sqlArgs = (strings: TemplateStringsArray, values: readonly SqlValue[]) => ({
+  sql: strings.reduce((text, part, i) => `${text}?${i}${part}`),
+  params: values,
+});
+
+/** What `open` returns: the client's methods, plus one property per synced table (and `sql`, with `tandem::sql()`). */
+export type Client<O extends ApiShape = ApiShape> = ClientCore<O> &
+  Tables<O> &
+  (O["sql"] extends true ? { readonly sql: Sql } : {});
 
 // ---- the client --------------------------------------------------------------------
 
@@ -157,6 +192,11 @@ export class ClientCore<O extends ApiShape = ApiShape> {
   #opened = new Map<number, { op: string; args: unknown; local: boolean }>();
   #listeners = new Map<number, Set<() => void>>();
   #tables = new Map<string, unknown>();
+  #sql: Sql = Object.assign(
+    async (strings: TemplateStringsArray, ...values: SqlValue[]) =>
+      (await this.#backend.queryLocal(SQL_OP, sqlArgs(strings, values))) as never[],
+    { live: (strings: TemplateStringsArray, ...values: SqlValue[]) => this.#live<never>(SQL_OP, sqlArgs(strings, values), true) },
+  );
   /** Every client event, for logging. Errors are also `console.warn`ed. */
   onEvent: (e: ClientEvent) => void = () => {};
 
@@ -173,6 +213,8 @@ export class ClientCore<O extends ApiShape = ApiShape> {
         if (typeof prop === "string" && !(prop in target)) {
           // Not thenable or JSON-able: `await` and JSON.stringify probe these.
           if (prop === "then" || prop === "toJSON") return undefined;
+          // `db.sql`: a table named "sql" is still `db.table("sql")`.
+          if (prop === "sql") return target.#sql;
           return target.table(prop as AnyTable<O>);
         }
         const v = Reflect.get(target, prop, target);
