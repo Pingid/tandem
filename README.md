@@ -14,7 +14,7 @@ on top.
 **1. Declare the table** (Rust, shared crate):
 
 ```rust
-use tandem::schema::{Integer, Table, TableDef, Text};
+use tandem::schema::{Col, Table, TableDef};
 use tandem::sync::SyncTable;
 use tandem::{Ctx, Result};
 
@@ -22,19 +22,27 @@ pub struct User(pub String); // your identity type; tandem doesn't need one
 
 pub struct Media;
 
+// Typed columns: they define the table, and build filters and queries.
+impl Media {
+    pub const ID: Col<Media, String> = Col::new("id");
+    pub const USER_ID: Col<Media, String> = Col::new("user_id");
+    pub const KIND: Col<Media, i64> = Col::new("kind");
+    pub const TITLE: Col<Media, String> = Col::new("title");
+}
+
 impl TableDef for Media {
     fn table_def() -> Table {
         Table::new("media")
-            .column::<Text>("id")
-            .column::<Text>("user_id")
-            .column::<Integer>("kind")
-            .column::<Text>("title")
-            .primary_key("id")
+            .with(Media::ID)
+            .with(Media::USER_ID)
+            .with(Media::KIND)
+            .with(Media::TITLE)
+            .primary_key(Media::ID)
     }
 }
 
 impl SyncTable for Media {
-    const SCOPE: &'static str = "user_id"; // each row belongs to one user
+    const SCOPE: &'static str = Media::USER_ID.name; // each row belongs to one user
 
     fn scope(cx: &Ctx) -> Result<String> {
         let User(id) = cx.require()?; // missing → the request is refused
@@ -47,14 +55,14 @@ impl SyncTable for Media {
 
 ```rust
 use tandem::Api;
-use tandem::sync::SyncEngine;
+use tandem::sync::{SyncEngine, queries, sync, writes};
 
 pub fn api() -> Api {
     let engine = SyncEngine::new();
     Api::new()
-        .add(engine.sync::<Media>())    // "sync": push + pull
-        .add(engine.queries::<Media>()) // "media.query": typed reads, client-only
-        .add(engine.writes::<Media>())  // "media.write": typed writes, client-only
+        .add(sync::<Media>(&engine))    // "sync": push + pull
+        .add(queries::<Media>(&engine)) // "media.query": typed reads, client-only
+        .add(writes::<Media>(&engine))  // "media.write": typed writes, client-only
 }
 ```
 
@@ -194,7 +202,7 @@ impl OnDemandTable for Doc {
     // writable(cx): checked before and after a write (default: readable)
 }
 
-Api::new().add(engine.on_demand::<Doc>()).add(engine.writes::<Doc>())
+Api::new().add(on_demand::<Doc>(&engine)).add(writes::<Doc>(&engine))
 ```
 
 ```ts

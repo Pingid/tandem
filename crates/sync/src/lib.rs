@@ -10,9 +10,9 @@
 //!
 //! let engine = SyncEngine::new();
 //! let ops = Api::new()
-//!     .add(engine.sync::<Media>())     // the op "sync": push + pull
-//!     .add(engine.queries::<Media>())  // "media.query": typed reads, local
-//!     .add(engine.writes::<Media>());  // "media.write": typed writes, local
+//!     .add(sync::<Media>(&engine))     // the op "sync": push + pull
+//!     .add(queries::<Media>(&engine))  // "media.query": typed reads, local
+//!     .add(writes::<Media>(&engine));  // "media.write": typed writes, local
 //! ops.install(&db)?; // both sides: clock tables and triggers
 //! ```
 //!
@@ -50,10 +50,10 @@ pub use engine::*;
 pub use changes::{Change, ChangeSet};
 
 mod query;
-pub use query::query_op;
+pub use query::{queries, query_op};
 
 mod write;
-pub use write::write_op;
+pub use write::{write_op, writes};
 
 /// A table synced on demand: each client holds only the rows it asks for
 /// (`db.<table>.get(key)`), not a whole scope. For rows fetched one at a time
@@ -66,7 +66,7 @@ pub use write::write_op;
 ///         Ok(Filter::new("owner = ? OR shared = 1", [me.clone()]))
 ///     }
 /// }
-/// Api::new().add(engine.on_demand::<Doc>())
+/// Api::new().add(on_demand::<Doc>(&engine))
 /// ```
 pub trait OnDemandTable: TableDef + 'static {
     /// The rows `cx` may read: asked-for rows outside it are `gone` to the client.

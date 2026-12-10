@@ -27,13 +27,16 @@ pub trait View: Op<Output = Vec<Self::Row>> {
 /// Register `C`: `api.add(view::<MyMovies>())`. The server returns
 /// every row matching the filter, built from the *authenticated* ctx.
 #[cfg_attr(not(feature = "ts"), allow(unused_mut))]
-pub fn view<C: View + MaybeTs>() -> impl Part
-where
-    C::Row: MaybeTs,
-{
+///
+/// The row needs no `TS` derive: its TS type comes from its table definition.
+pub fn view<C: View + MaybeTs>() -> impl Part {
     |mut api: Api| {
         #[cfg(feature = "ts")]
-        api.ts.view::<C, C::Row>(C::NAME);
+        api.ts.view::<C>(
+            C::NAME,
+            crate::ts::short_name::<C::Row>(),
+            &C::Row::table_def(),
+        );
 
         let locate: Locate = |cx, args| {
             let c: C = serde_json::from_value(args)?;

@@ -206,93 +206,6 @@ impl SyncEngine {
         Self::default()
     }
 
-    /// A part that syncs `T`. The first one on an api also brings the
-    /// `sync` op. `Api::install` creates the clocks and triggers: run it on
-    /// both the server's database and each client's.
-    pub fn sync<T: SyncTable>(&self) -> impl Part + use<T> {
-        let engine = self.clone();
-        move |mut api: Api| {
-            let table = T::table_def();
-            api.claim_table(&table.name);
-            {
-                let mut tables = engine.tables.lock().unwrap();
-                assert!(
-                    tables.iter().all(|s| s.table.name != table.name),
-                    "table {:?} synced twice",
-                    table.name
-                );
-                tables.push(SyncedTable {
-                    table,
-                    scope_col: Some(T::SCOPE),
-                    scope: T::scope,
-                    validate: T::validate,
-                    readable: None,
-                    writable: None,
-                });
-            }
-            let api = api.on_install(|db| clock::install(db, &T::table_def(), Some(T::SCOPE)));
-            if api.has(SyncRequest::NAME) {
-                api
-            } else {
-                engine.register(api)
-            }
-        }
-    }
-
-    /// A part that syncs `T` on demand: a client holds only the rows it
-    /// asks for (`"<table>.get"`, `db.<table>.get(key)` in JS), kept current
-    /// while it watches them, and evicted a while after it stops. Reads and
-    /// writes are checked per row against `T::readable` / `T::writable`.
-    pub fn on_demand<T: OnDemandTable>(&self) -> impl Part + use<T> {
-        let engine = self.clone();
-        move |mut api: Api| {
-            let table = T::table_def();
-            #[cfg(feature = "ts")]
-            api.ts_types().table_get(&table);
-            api.claim_table(&table.name);
-            {
-                let mut tables = engine.tables.lock().unwrap();
-                assert!(
-                    tables.iter().all(|s| s.table.name != table.name),
-                    "table {:?} synced twice",
-                    table.name
-                );
-                tables.push(SyncedTable {
-                    table: table.clone(),
-                    scope_col: None,
-                    scope: |_| Ok(String::new()),
-                    validate: T::validate,
-                    readable: Some(T::readable),
-                    writable: Some(T::writable),
-                });
-            }
-            // `{ <key columns> }` -> that row, from the cache. Watching it
-            // tells sync to fetch the row and keep it current.
-            let name = table.name.clone();
-            let (open, close) = (name.clone(), name);
-            let watch = Watch::new(
-                move |_, db, args| interest::retain(db, &open, &key_of::<T>(args)?.to_string()),
-                move |_, db, args| interest::release(db, &close, &key_of::<T>(args)?.to_string()),
-            );
-            let api = api
-                .on_install(|db| clock::install(db, &T::table_def(), None))
-                .local_read(
-                    get_op(&table.name),
-                    |_, args| {
-                        let t = T::table_def();
-                        let f = key_filter(&t, key_of::<T>(&args)?.as_array().expect("array"));
-                        Ok(Plan::all(t, f))
-                    },
-                    Some(watch),
-                );
-            if api.has(SyncRequest::NAME) {
-                api
-            } else {
-                engine.register(api)
-            }
-        }
-    }
-
     pub(crate) fn assert_synced(&self, name: &str, what: &str) {
         assert!(
             self.tables
@@ -300,7 +213,7 @@ impl SyncEngine {
                 .unwrap()
                 .iter()
                 .any(|s| s.table.name == name),
-            "engine.{what}::<{name}>(): part engine.sync or engine.on_demand for it first",
+            "{what}::<{name}>(&engine): add `sync` or `on_demand` for it first",
         );
     }
 
@@ -540,5 +453,92 @@ impl SyncEngine {
         merged.touched.sort();
         merged.touched.dedup();
         Ok(merged.touched)
+    }
+}
+
+/// A part that syncs `T`. The first one on an api also brings the
+/// `sync` op. `Api::install` creates the clocks and triggers: run it on
+/// both the server's database and each client's.
+pub fn sync<T: SyncTable>(engine: &SyncEngine) -> impl Part + use<T> {
+    let engine = engine.clone();
+    move |mut api: Api| {
+        let table = T::table_def();
+        api.claim_table(&table.name);
+        {
+            let mut tables = engine.tables.lock().unwrap();
+            assert!(
+                tables.iter().all(|s| s.table.name != table.name),
+                "table {:?} synced twice",
+                table.name
+            );
+            tables.push(SyncedTable {
+                table,
+                scope_col: Some(T::SCOPE),
+                scope: T::scope,
+                validate: T::validate,
+                readable: None,
+                writable: None,
+            });
+        }
+        let api = api.on_install(|db| clock::install(db, &T::table_def(), Some(T::SCOPE)));
+        if api.has(SyncRequest::NAME) {
+            api
+        } else {
+            engine.register(api)
+        }
+    }
+}
+
+/// A part that syncs `T` on demand: a client holds only the rows it
+/// asks for (`"<table>.get"`, `db.<table>.get(key)` in JS), kept current
+/// while it watches them, and evicted a while after it stops. Reads and
+/// writes are checked per row against `T::readable` / `T::writable`.
+pub fn on_demand<T: OnDemandTable>(engine: &SyncEngine) -> impl Part + use<T> {
+    let engine = engine.clone();
+    move |mut api: Api| {
+        let table = T::table_def();
+        #[cfg(feature = "ts")]
+        api.ts_types().table_get(&table);
+        api.claim_table(&table.name);
+        {
+            let mut tables = engine.tables.lock().unwrap();
+            assert!(
+                tables.iter().all(|s| s.table.name != table.name),
+                "table {:?} synced twice",
+                table.name
+            );
+            tables.push(SyncedTable {
+                table: table.clone(),
+                scope_col: None,
+                scope: |_| Ok(String::new()),
+                validate: T::validate,
+                readable: Some(T::readable),
+                writable: Some(T::writable),
+            });
+        }
+        // `{ <key columns> }` -> that row, from the cache. Watching it
+        // tells sync to fetch the row and keep it current.
+        let name = table.name.clone();
+        let (open, close) = (name.clone(), name);
+        let watch = Watch::new(
+            move |_, db, args| interest::retain(db, &open, &key_of::<T>(args)?.to_string()),
+            move |_, db, args| interest::release(db, &close, &key_of::<T>(args)?.to_string()),
+        );
+        let api = api
+            .on_install(|db| clock::install(db, &T::table_def(), None))
+            .local_read(
+                get_op(&table.name),
+                |_, args| {
+                    let t = T::table_def();
+                    let f = key_filter(&t, key_of::<T>(&args)?.as_array().expect("array"));
+                    Ok(Plan::all(t, f))
+                },
+                Some(watch),
+            );
+        if api.has(SyncRequest::NAME) {
+            api
+        } else {
+            engine.register(api)
+        }
     }
 }

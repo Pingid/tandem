@@ -14,8 +14,12 @@ ts-rs = { version = "12", features = [
 
 serde_json = { version = "1", optional = true }
 
+# `table!` builds column constants (`USER_ID`) from field names (`user_id`).
+pastey = { version = "0.2.3", optional = true }
+
 [features]
 default = ["json", "ts", "macros"]
-macros = []
 json = ["dep:serde_json"]
 ts = ["dep:ts-rs"]
+# The `table!` macro.
+macros = ["dep:pastey"]

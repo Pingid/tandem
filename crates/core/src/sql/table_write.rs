@@ -245,19 +245,17 @@ pub fn update_row(db: &Connection, t: &Table, pk: &[Json], row: &RawRow) -> Resu
 mod tests {
     use rusqlite::Connection;
     use serde_json::json;
-    use tandem_schema::{Bool, Integer, Sql as Ddl, Text};
+    use tandem_schema::{Column, Sql as Ddl};
 
     use super::*;
 
     fn table() -> Table {
-        let mut t = Table::new("notes")
-            .column::<Integer>("id")
-            .column::<Text>("owner")
-            .column::<Text>("body")
-            .column::<Bool>("done")
-            .primary_key("id");
-        t.columns[3].default = Some("0".into());
-        t
+        Table::new("notes")
+            .column::<i64>("id")
+            .column::<String>("owner")
+            .column::<String>("body")
+            .with(Column::of::<bool>("done").default("0"))
+            .primary_key("id")
     }
 
     fn db() -> Connection {

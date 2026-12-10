@@ -97,12 +97,21 @@ impl<T> MaybeTs for T {}
 #[cfg(feature = "ts")]
 pub use imp::TsOps;
 
+/// `T`'s name without its path or generics: `app::tables::Media` → `Media`.
+/// What a view's row type is called in TS.
+#[cfg(feature = "ts")]
+pub(crate) fn short_name<T: ?Sized>() -> &'static str {
+    let full = std::any::type_name::<T>();
+    let base = full.split('<').next().unwrap_or(full);
+    base.rsplit("::").next().unwrap_or(base)
+}
+
 #[cfg(feature = "ts")]
 mod imp {
     use std::any::TypeId;
     use std::collections::{BTreeMap, HashSet};
 
-    use tandem_schema::{Table, Ty};
+    use tandem_schema::{Column, Table, Ty};
     use ts_rs::{Config, TS, TypeVisitor};
 
     const HEADER: &str = "// Generated from the app's `api()` by tandem. Do not edit by hand.\n";
@@ -118,19 +127,19 @@ mod imp {
     }
 
     impl TsOps {
-        /// A table with a query op (`engine.queries`).
+        /// A table with a query op (`queries`).
         pub fn table_query(&mut self, table: &Table, scope: Option<&str>) {
             let t = self.table(table, scope);
             assert!(!t.query, "table {:?} queryable twice", table.name);
             t.query = true;
         }
 
-        /// An on-demand table (`engine.on_demand`): `get` by key.
+        /// An on-demand table (`on_demand`): `get` by key.
         pub fn table_get(&mut self, table: &Table) {
             self.table(table, None).get = true;
         }
 
-        /// A table with a write op (`engine.writes`).
+        /// A table with a write op (`writes`).
         pub fn table_write(&mut self, table: &Table, scope: Option<&str>) {
             let t = self.table(table, scope);
             assert!(!t.write, "table {:?} writable twice", table.name);
@@ -138,32 +147,12 @@ mod imp {
         }
 
         fn table(&mut self, table: &Table, scope: Option<&str>) -> &mut TableTs {
-            let field = |c: &tandem_schema::Column, optional: bool| {
-                format!(
-                    "{:?}{}: {}",
-                    c.name,
-                    if optional { "?" } else { "" },
-                    column_ts(c)
-                )
-            };
-            let row: Vec<String> = table.columns.iter().map(|c| field(c, false)).collect();
+            let row = self.row(table, |_| false);
             // An insert may leave out what gets filled in: by the database
             // (nullable, defaulted) or by the client (the scope).
-            let insert: Vec<String> = table
-                .columns
-                .iter()
-                .map(|c| {
-                    field(
-                        c,
-                        c.nullable || c.default.is_some() || Some(c.name.as_str()) == scope,
-                    )
-                })
-                .collect();
-            let row = format!("{{ {} }}", row.join("; "));
-            // Json columns' types refer to `JsonValue`: make sure it's declared.
-            if row.contains("JsonValue") {
-                self.decls.add::<serde_json::Value>();
-            }
+            let insert = self.row(table, |c| {
+                c.nullable || c.default.is_some() || Some(c.name.as_str()) == scope
+            });
             let key = table
                 .pk
                 .0
@@ -174,7 +163,7 @@ mod imp {
                 .entry(table.name.clone())
                 .or_insert_with(|| TableTs {
                     row,
-                    insert: format!("{{ {} }}", insert.join("; ")),
+                    insert,
                     key: if key.is_empty() {
                         "never".into()
                     } else {
@@ -186,15 +175,38 @@ mod imp {
                 })
         }
 
-        pub fn view<A: TS + 'static, R: TS + 'static>(&mut self, name: &str) {
+        /// A view over `table`. Its row type is built from the table's
+        /// columns, as `tables` rows are, so the row needs no `TS` derive and
+        /// can't disagree with the table; it's declared as `row_name` (the
+        /// Rust row type's name), which apps import.
+        pub fn view<A: TS + 'static>(&mut self, name: &str, row_name: &str, table: &Table) {
             self.decls.add::<A>();
-            self.decls.add::<R>();
-            let cfg = &self.decls.cfg;
+            let row = self.row(table, |_| false);
+            self.decls
+                .declare(row_name, format!("export type {row_name} = {row};"));
+            let args = A::name(&self.decls.cfg);
             self.views.push(format!(
-                "    {name:?}: {{ args: {}; row: {} }};",
-                A::name(cfg),
-                R::name(cfg)
+                "    {name:?}: {{ args: {args}; row: {row_name} }};"
             ));
+        }
+
+        /// `table`'s row as a TS object type, `{ "id": string; ... }`, with
+        /// the columns `optional` picks marked `?`.
+        fn row(&mut self, table: &Table, optional: impl Fn(&Column) -> bool) -> String {
+            let fields: Vec<String> = table
+                .columns
+                .iter()
+                .map(|c| {
+                    let q = if optional(c) { "?" } else { "" };
+                    format!("{:?}{q}: {}", c.name, column_ts(c))
+                })
+                .collect();
+            let row = format!("{{ {} }}", fields.join("; "));
+            // Json columns' types refer to `JsonValue`: make sure it's declared.
+            if row.contains("JsonValue") {
+                self.decls.add::<serde_json::Value>();
+            }
+            row
         }
 
         pub fn call<A: TS + 'static, O: TS + 'static>(&mut self, name: &str, mutation: bool) {
@@ -296,6 +308,19 @@ mod imp {
     }
 
     impl Decls {
+        /// Declare `ident` as `decl`, once. Declaring it again the same way
+        /// (two views over one table) is fine; differently is a bug.
+        fn declare(&mut self, ident: &str, decl: String) {
+            if self.names.insert(ident.to_string()) {
+                self.out.push((ident.to_string(), decl));
+            } else if let Some((_, have)) = self.out.iter().find(|(n, _)| n == ident) {
+                assert!(
+                    *have == decl,
+                    "two different TS types named {ident:?}:\n{have}\n{decl}"
+                );
+            }
+        }
+
         fn add<T: TS + 'static + ?Sized>(&mut self) {
             if !self.seen.insert(TypeId::of::<T>()) {
                 return;
@@ -321,5 +346,22 @@ mod imp {
         fn visit<T: TS + 'static + ?Sized>(&mut self) {
             self.add::<T>();
         }
+    }
+}
+
+#[cfg(all(test, feature = "ts"))]
+mod tests {
+    use super::short_name;
+
+    mod rows {
+        pub struct Media;
+        pub struct Page<T>(T);
+    }
+
+    #[test]
+    fn short_names_drop_path_and_generics() {
+        assert_eq!(short_name::<rows::Media>(), "Media");
+        assert_eq!(short_name::<rows::Page<rows::Media>>(), "Page");
+        assert_eq!(short_name::<String>(), "String");
     }
 }

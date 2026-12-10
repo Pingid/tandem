@@ -4,9 +4,9 @@
 use serde::{Deserialize, Serialize};
 
 use tandem::op::{Mutation, Op, Query, View, mutation, query, view};
-use tandem::rusqlite::{Connection, Transaction, params};
-use tandem::schema::{Bool, Integer, Sql, Table, TableDef, Text};
-use tandem::sync::{OnDemandTable, SyncEngine, SyncTable};
+use tandem::rusqlite::{Connection, Transaction};
+use tandem::schema::{Sql, TableDef, table};
+use tandem::sync::{OnDemandTable, SyncEngine, SyncTable, on_demand, queries, sync, writes};
 use tandem::{Api, Ctx, Filter, Result};
 
 #[cfg(not(target_family = "wasm"))]
@@ -29,16 +29,16 @@ pub fn api_with(engine: &SyncEngine) -> Api {
         .add(view::<MyMovies>())
         .add(view::<MyMedia>())
         // `sync`: every row of `media` the user may see, kept current.
-        .add(engine.sync::<Media>())
+        .add(sync::<Media>(engine))
         // `media.query`: typed queries over those rows, run on the client.
-        .add(engine.queries::<Media>())
+        .add(queries::<Media>(engine))
         // `media.write`: insert/upsert/update/delete on the client's own
         // SQLite; synced to the server in the background.
-        .add(engine.writes::<Media>())
+        .add(writes::<Media>(engine))
         // `docs`: shared documents, synced on demand: a client holds only
         // the ones it opens (`db.docs.get({ id })`), checked per row.
-        .add(engine.on_demand::<Doc>())
-        .add(engine.writes::<Doc>())
+        .add(on_demand::<Doc>(engine))
+        .add(writes::<Doc>(engine))
 }
 
 /// The app's own tables, on both sides. The server then runs `api().install(db)`.
@@ -48,27 +48,21 @@ pub fn migrate(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// A shared document: its owner, and anyone if `shared`, may read and edit it.
-pub struct Doc;
-
-impl TableDef for Doc {
-    fn table_def() -> Table {
-        let mut t = Table::new("docs")
-            .column::<Text>("id")
-            .column::<Text>("owner")
-            .column::<Text>("title")
-            .column::<Text>("body")
-            .column::<Bool>("shared")
-            .primary_key("id");
-        t.columns[4].default = Some("0".into());
-        t
+table! {
+    /// A shared document: its owner, and anyone if `shared`, may read and edit it.
+    pub struct Doc("docs", key(id)) {
+        pub id: String,
+        pub owner: String,
+        pub title: String,
+        pub body: String,
+        pub shared: bool = false,
     }
 }
 
 impl OnDemandTable for Doc {
     fn readable(cx: &Ctx) -> Result<Filter> {
         let User(me) = cx.require()?;
-        Ok(Filter::new("owner = ? OR shared = 1", [me.clone()]))
+        Ok(Doc::OWNER.eq(me).or(Doc::SHARED.eq(true)))
     }
 }
 
@@ -78,29 +72,21 @@ pub struct User(pub String);
 
 // ---- tables -----------------------------------------------------------------
 
-/// A full row: what views cache.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, ts_rs::TS)]
-pub struct Media {
-    pub id: String,
-    pub user_id: String,
-    pub kind: i64,
-    pub title: String,
-}
-
-impl TableDef for Media {
-    fn table_def() -> Table {
-        Table::new("media")
-            .column::<Text>("id")
-            .column::<Text>("user_id")
-            .column::<Integer>("kind")
-            .column::<Text>("title")
-            .primary_key("id")
+// The row views return is the table's own declaration, so the two can't drift.
+table! {
+    /// A full row: what views cache. Its TS type comes from the table.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    pub struct Media("media", key(id)) {
+        pub id: String,
+        pub user_id: String,
+        pub kind: i64,
+        pub title: String,
     }
 }
 
 impl SyncTable for Media {
     /// Each row belongs to one user, by `user_id`.
-    const SCOPE: &'static str = "user_id";
+    const SCOPE: &'static str = Media::USER_ID.name;
 
     fn scope(cx: &Ctx) -> Result<String> {
         let User(id) = cx.require()?;
@@ -133,7 +119,7 @@ impl View for MyMovies {
 
     fn filter(&self, cx: &Ctx) -> Result<Filter> {
         let User(id) = cx.require()?;
-        Ok(Filter::new("user_id = ? AND kind = 0", [id.clone()]))
+        Ok(Media::USER_ID.eq(id).and(Media::KIND.eq(0)))
     }
 }
 
@@ -151,7 +137,7 @@ impl View for MyMedia {
 
     fn filter(&self, cx: &Ctx) -> Result<Filter> {
         let User(id) = cx.require()?;
-        Ok(Filter::new("user_id = ?", [id.clone()]))
+        Ok(Media::USER_ID.eq(id))
     }
 }
 
@@ -174,15 +160,14 @@ impl Op for Movies {
 
 impl Query for Movies {
     fn run(&self, cx: &Ctx, db: &Connection) -> Result<Vec<Movie>> {
-        let mut stmt = db.prepare("SELECT id, title FROM media WHERE user_id = ? AND kind = 0")?;
         let User(id) = cx.require()?;
-        let rows = stmt.query_map(params![id], |r| {
-            Ok(Movie {
-                id: r.get(0)?,
-                title: r.get(1)?,
-            })
-        })?;
-        Ok(rows.collect::<tandem::rusqlite::Result<_>>()?)
+        let rows = Media::select((Media::ID, Media::TITLE))
+            .filter(Media::USER_ID.eq(id).and(Media::KIND.eq(0)))
+            .all(db)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, title)| Movie { id, title })
+            .collect())
     }
 }
 
@@ -202,9 +187,15 @@ impl Op for AddMedia {
 
 impl Mutation for AddMedia {
     fn apply(&self, cx: &Ctx, tx: &Transaction) -> Result<()> {
-        tx.execute(
-            "INSERT INTO media (id, user_id, kind, title) VALUES (?, ?, ?, ?)",
-            params![self.id, cx.require::<User>()?.0, self.kind, self.title],
+        let User(me) = cx.require()?;
+        Media::insert(
+            tx,
+            [
+                Media::ID.set(&self.id),
+                Media::USER_ID.set(me),
+                Media::KIND.set(self.kind),
+                Media::TITLE.set(&self.title),
+            ],
         )?;
         Ok(())
     }
@@ -223,10 +214,8 @@ impl Op for RemoveMedia {
 impl Mutation for RemoveMedia {
     fn apply(&self, cx: &Ctx, tx: &Transaction) -> Result<bool> {
         // Scoped: you can only remove your own.
-        let n = tx.execute(
-            "DELETE FROM media WHERE id = ? AND user_id = ?",
-            params![self.id, cx.require::<User>()?.0],
-        )?;
+        let User(me) = cx.require()?;
+        let n = Media::delete(tx, Media::ID.eq(&self.id).and(Media::USER_ID.eq(me)))?;
         Ok(n > 0)
     }
 }

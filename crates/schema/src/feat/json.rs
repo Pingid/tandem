@@ -1,43 +1,38 @@
-use std::marker::PhantomData;
-
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use serde::{Serialize, de::DeserializeOwned};
 
-#[cfg(feature = "ts")]
-use crate::TsSpec;
-use crate::{Logical, SqlType, Ty, TypeSpec, rusqlite};
+use crate::{ColumnType, Logical, MaybeTs, Ty, rusqlite};
 
-// ============================================================================
-// Json
-// ============================================================================
-pub struct Json<T = serde_json::Value>(PhantomData<T>);
+/// A TEXT column holding `T` as JSON: `Col<Doc, Json<Vec<String>>>`.
+/// Crosses into JS as the parsed value, not the text.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Json<T = serde_json::Value>(pub T);
 
-impl<T> TypeSpec for Json<T> {
-    fn ty() -> Ty {
-        Ty::TEXT
-    }
-    fn logical() -> Logical {
-        Logical::Json
+impl<T> From<T> for Json<T> {
+    fn from(value: T) -> Self {
+        Json(value)
     }
 }
 
-impl<T: Serialize + DeserializeOwned> SqlType for Json<T> {
-    type Rust = T;
-
-    fn from_sql(
-        value: rusqlite::types::ValueRef<'_>,
-    ) -> rusqlite::types::FromSqlResult<Self::Rust> {
-        let text = value.as_str()?;
-        serde_json::from_str(text).map_err(|e| rusqlite::types::FromSqlError::Other(e.into()))
+impl<T: DeserializeOwned> FromSql for Json<T> {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        serde_json::from_str(value.as_str()?)
+            .map(Json)
+            .map_err(|e| FromSqlError::Other(e.into()))
     }
+}
 
-    fn to_sql<'a>(value: &'a Self::Rust) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'a>> {
-        let s = serde_json::to_string(value)
+impl<T: Serialize> ToSql for Json<T> {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        let s = serde_json::to_string(&self.0)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-        Ok(rusqlite::types::ToSqlOutput::from(s))
+        Ok(ToSqlOutput::from(s))
     }
 }
 
-#[cfg(feature = "ts")]
-impl<T: ts_rs::TS> TsSpec for Json<T> {
+impl<T: Serialize + DeserializeOwned + MaybeTs> ColumnType for Json<T> {
+    const TY: Ty = Ty::TEXT;
+    const LOGICAL: Logical = Logical::Json;
     type Ts = T;
 }

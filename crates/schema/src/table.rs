@@ -16,11 +16,11 @@ pub struct Column {
     pub ty: Ty,
     pub nullable: bool,
     pub default: Option<String>,
-    /// How values cross into JSON. From the marker in `Table::column::<T>()`.
+    /// How values cross into JSON. From the column's Rust type.
     #[serde(default)]
     pub logical: Logical,
-    /// The values' TypeScript type (`"string | null"`), from the marker's
-    /// `TsSpec`, when this crate's `ts` feature is on.
+    /// The values' TypeScript type (`"string | null"`), from the column's
+    /// `ColumnType::Ts`, when this crate's `ts` feature is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts: Option<String>,
 }
@@ -38,17 +38,16 @@ impl Table {
         }
     }
 
-    pub fn column<T: TypeSpec + TsSpec>(mut self, name: impl Into<String>) -> Self {
-        let v = Column {
-            name: name.into(),
-            default: T::default(),
-            ty: T::ty(),
-            nullable: T::nullable(),
-            logical: T::logical(),
-            ts: ts::<T>(),
-        };
-        self.columns.push(v);
+    /// Add a column: `.with(Media::TITLE)`, or with a default,
+    /// `.with(Doc::SHARED.default(false))`.
+    pub fn with(mut self, c: impl Into<Column>) -> Self {
+        self.columns.push(c.into());
         self
+    }
+
+    /// Add a column by name and Rust type, without a handle: `.column::<i64>("n")`.
+    pub fn column<T: ColumnType>(self, name: impl Into<String>) -> Self {
+        self.with(Column::of::<T>(name))
     }
 
     pub fn primary_key(mut self, key: impl Into<Key>) -> Self {
@@ -62,6 +61,18 @@ impl Table {
 // ============================================================================
 
 impl Column {
+    /// A column holding `T`: its storage class, nullability and JSON meaning.
+    pub fn of<T: ColumnType>(name: impl Into<String>) -> Self {
+        Column {
+            name: name.into(),
+            ty: T::TY,
+            nullable: T::NULLABLE,
+            default: None,
+            logical: T::LOGICAL,
+            ts: ts::<T>(),
+        }
+    }
+
     pub fn nullable(mut self, n: bool) -> Self {
         self.nullable = n;
         self
@@ -124,7 +135,7 @@ where
 // ============================================================================
 
 #[cfg(feature = "ts")]
-fn ts<T: TsSpec>() -> Option<String> {
+fn ts<T: ColumnType>() -> Option<String> {
     // Integers cross into JS as JSON numbers, never BigInt.
     let cfg = ts_rs::Config::new().with_large_int("number");
     Some(<T::Ts as ts_rs::TS>::inline(&cfg))
@@ -142,10 +153,10 @@ mod tests {
     #[test]
     fn columns_know_their_logical_and_ts_types() {
         let t = Table::new("t")
-            .column::<Integer>("n")
-            .column::<Bool>("b")
-            .column::<Nullable<Text>>("s")
-            .column::<Blob>("bytes")
+            .column::<i64>("n")
+            .column::<bool>("b")
+            .column::<Option<String>>("s")
+            .column::<Vec<u8>>("bytes")
             .column::<Json>("j");
         let ts = |c: &str| t.col(c).unwrap().ts.clone().unwrap();
         assert_eq!(ts("n"), "number");

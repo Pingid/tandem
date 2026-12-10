@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-tandem-schema = { path = "../schema" }
+tandem-schema = { path = "../schema", default-features = false, features = ["json", "ts"] }
 
 rusqlite = { version = "0.39.0", features = ["bundled"] }
 anyhow = "1.0.105"

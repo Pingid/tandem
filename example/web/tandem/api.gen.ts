@@ -23,10 +23,7 @@ fetch: Array<Array<JsonValue>>,
  */
 watch: Array<Array<JsonValue>>, };
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
-/**
- * A full row: what views cache.
- */
-export type Media = { id: string, user_id: string, kind: number, title: string, };
+export type Media = { "id": string; "user_id": string; "kind": number; "title": string };
 export type Movie = { id: string, title: string, };
 /**
  * A plain query: a projection, runnable locally or remotely.

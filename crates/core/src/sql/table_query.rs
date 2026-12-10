@@ -237,18 +237,18 @@ fn order_by(t: &Table, v: &Json) -> Result<Vec<(String, Dir)>> {
 mod tests {
     use rusqlite::Connection;
     use serde_json::json;
-    use tandem_schema::{Bool, Integer, Json as JsonCol, Nullable, Sql as Ddl, Text};
+    use tandem_schema::{Json as JsonCol, Sql as Ddl};
 
     use super::*;
     use crate::sql::upsert;
 
     fn table() -> Table {
         Table::new("people")
-            .column::<Integer>("id")
-            .column::<Text>("email")
-            .column::<Text>("role")
-            .column::<Bool>("active")
-            .column::<Nullable<Text>>("nick")
+            .column::<i64>("id")
+            .column::<String>("email")
+            .column::<String>("role")
+            .column::<bool>("active")
+            .column::<Option<String>>("nick")
             .column::<JsonCol>("tags")
             .primary_key("id")
     }

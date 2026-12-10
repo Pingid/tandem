@@ -4,8 +4,8 @@
 //!
 //! ```ignore
 //! Api::new()
-//!     .add(engine.sync::<Media>())
-//!     .add(engine.queries::<Media>()) // the local-only op "media.query"
+//!     .add(sync::<Media>(&engine))
+//!     .add(queries::<Media>(&engine)) // the local-only op "media.query"
 //! ```
 //!
 //! From JS: `store.query("media", { where: { kind: 0 }, orderBy: { title: "asc" } })`
@@ -25,28 +25,21 @@ pub fn query_op(table: &str) -> String {
     format!("{table}.query")
 }
 
-impl SyncEngine {
-    /// A part with `T`'s table query: the op `"<table>.query"`, which takes a
-    /// [`TableQuery`] and returns the matching rows. It runs only against the
-    /// client's cache (`dispatch` refuses it), so it can't reach rows outside
-    /// the user's scope (or, for an on-demand table, beyond the rows it holds).
-    /// Part `self.sync::<T>()` or `self.on_demand::<T>()` first.
-    pub fn queries<T: TableDef + 'static>(&self) -> impl Part + use<T> {
-        let engine = self.clone();
-        #[cfg_attr(not(feature = "ts"), allow(unused_mut))]
-        move |mut api: Api| {
-            let table = T::table_def();
-            engine.assert_synced(&table.name, "queries");
+pub fn queries<T: TableDef + 'static>(engine: &SyncEngine) -> impl Part + use<T> {
+    let engine = engine.clone();
+    #[cfg_attr(not(feature = "ts"), allow(unused_mut))]
+    move |mut api: Api| {
+        let table = T::table_def();
+        engine.assert_synced(&table.name, "queries");
 
-            #[cfg(feature = "ts")]
-            api.ts_types()
-                .table_query(&table, engine.table(&table.name).expect("synced").scope_col);
+        #[cfg(feature = "ts")]
+        api.ts_types()
+            .table_query(&table, engine.table(&table.name).expect("synced").scope_col);
 
-            api.local_read(
-                query_op(&table.name),
-                |_, args| TableQuery::plan(T::table_def(), args),
-                None,
-            )
-        }
+        api.local_read(
+            query_op(&table.name),
+            |_, args| TableQuery::plan(T::table_def(), args),
+            None,
+        )
     }
 }

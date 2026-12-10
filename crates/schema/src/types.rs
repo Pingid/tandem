@@ -1,5 +1,6 @@
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{FromSql, ToSql};
 
+/// A column's SQLite storage class, as written in `CREATE TABLE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Ty {
@@ -14,6 +15,9 @@ impl Default for Ty {
         Ty::TEXT
     }
 }
+
+// Payloads of `Ty`'s variants, kept so `Ty` serializes as it always has.
+// Columns are typed by Rust types (`ColumnType`), not by these.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Integer;
@@ -50,146 +54,53 @@ pub enum Logical {
     Json,
 }
 
-pub trait TypeSpec {
-    /// SQLite storage type used in `CREATE TABLE`.
-    fn ty() -> Ty;
-    fn logical() -> Logical {
-        Logical::Plain
-    }
-    fn nullable() -> bool {
-        false
-    }
-    fn default() -> Option<String> {
-        None
-    }
-}
-
+/// `ts_rs::TS` when this crate's `ts` feature is on, anything otherwise.
 #[cfg(feature = "ts")]
-pub trait TsSpec {
-    type Ts: ts_rs::TS;
-}
+pub trait MaybeTs: ts_rs::TS {}
+#[cfg(feature = "ts")]
+impl<T: ts_rs::TS> MaybeTs for T {}
 
 #[cfg(not(feature = "ts"))]
-pub trait TsSpec {}
+pub trait MaybeTs {}
 #[cfg(not(feature = "ts"))]
-impl<T> TsSpec for T {}
+impl<T> MaybeTs for T {}
 
-pub trait SqlType {
-    /// The Rust value a column of this type reads into / writes from.
-    type Rust;
+/// A Rust type a column can hold: `String`, `i64`, `bool`, `Option<T>`,
+/// `Json<T>`... It reads and binds through rusqlite as itself, so a column of
+/// `T` is read with `row.get::<_, T>(..)` and bound as `&T`.
+pub trait ColumnType: FromSql + ToSql {
+    /// Storage class in `CREATE TABLE`.
+    const TY: Ty;
+    const LOGICAL: Logical = Logical::Plain;
+    const NULLABLE: bool = false;
 
-    fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self::Rust>;
-    fn to_sql<'a>(value: &'a Self::Rust) -> rusqlite::Result<ToSqlOutput<'a>>;
+    /// The values' TypeScript type: usually `Self`.
+    type Ts: MaybeTs;
 }
 
-/// Markers whose Rust type already implements rusqlite's `FromSql`/`ToSql`.
-macro_rules! sql_type {
-    ($($marker:ident => $rust:ty),* $(,)?) => {
-        $(impl TypeSpec for $marker {
-            fn ty() -> Ty {
-                Ty::$marker($marker)
-            }
-        })*
-         $(impl SqlType for $marker {
-            type Rust = $rust;
-
-            fn from_sql(value: ValueRef<'_>) -> FromSqlResult<$rust> {
-                <$rust as FromSql>::column_result(value)
-            }
-            fn to_sql(value: &$rust) -> rusqlite::Result<ToSqlOutput<'_>> {
-                ToSql::to_sql(value)
-            }
-        })*
-        #[cfg(feature = "ts")]
-        $(impl TsSpec for $marker {
+macro_rules! column_type {
+    ($($rust:ty => $ty:ident $(, $logical:ident)?;)*) => {
+        $(impl ColumnType for $rust {
+            const TY: Ty = Ty::$ty($ty);
+            $(const LOGICAL: Logical = Logical::$logical;)?
             type Ts = $rust;
         })*
     };
 }
 
-sql_type! {
-    Integer => i64,
-    Real => f64,
-    Text => String,
-    Blob => Vec<u8>,
+column_type! {
+    i64 => Integer;
+    i32 => Integer;
+    f64 => Real;
+    String => Text;
+    Vec<u8> => Blob;
+    bool => Integer, Bool;
 }
-
-// ============================================================================
-// Nullable
-// ============================================================================
 
 /// Nullable column of `T`; reads `NULL` as `None`.
-pub struct Nullable<T>(pub T);
-
-impl<T: TypeSpec> TypeSpec for Nullable<T> {
-    fn ty() -> Ty {
-        T::ty()
-    }
-    fn logical() -> Logical {
-        T::logical()
-    }
-    fn nullable() -> bool {
-        true
-    }
-    fn default() -> Option<String> {
-        T::default()
-    }
-}
-
-impl<T: SqlType> SqlType for Nullable<T> {
-    type Rust = Option<T::Rust>;
-
-    fn from_sql(value: ValueRef<'_>) -> FromSqlResult<Self::Rust> {
-        match value {
-            ValueRef::Null => Ok(None),
-            v => T::from_sql(v).map(Some),
-        }
-    }
-    fn to_sql(value: &Self::Rust) -> rusqlite::Result<ToSqlOutput<'_>> {
-        match value {
-            None => Ok(ToSqlOutput::from(rusqlite::types::Null)),
-            Some(v) => T::to_sql(v),
-        }
-    }
-}
-
-#[cfg(feature = "ts")]
-impl<T: TsSpec> TsSpec for Nullable<T> {
+impl<T: ColumnType> ColumnType for Option<T> {
+    const TY: Ty = T::TY;
+    const LOGICAL: Logical = T::LOGICAL;
+    const NULLABLE: bool = true;
     type Ts = Option<T::Ts>;
-}
-
-// ============================================================================
-// Bool
-// ============================================================================
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Bool;
-
-impl TypeSpec for Bool {
-    fn ty() -> Ty {
-        Ty::Integer(Integer)
-    }
-    fn logical() -> Logical {
-        Logical::Bool
-    }
-}
-
-/// `bool` stored as INTEGER; only 0 and 1 are accepted on read.
-impl SqlType for Bool {
-    type Rust = bool;
-
-    fn from_sql(value: ValueRef<'_>) -> FromSqlResult<bool> {
-        match value.as_i64()? {
-            0 => Ok(false),
-            1 => Ok(true),
-            n => Err(FromSqlError::OutOfRange(n)),
-        }
-    }
-    fn to_sql(value: &bool) -> rusqlite::Result<ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::from(*value as i64))
-    }
-}
-
-#[cfg(feature = "ts")]
-impl TsSpec for Bool {
-    type Ts = bool;
 }

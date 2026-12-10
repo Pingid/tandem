@@ -6,8 +6,8 @@ use tandem_core::rusqlite::Connection;
 use tandem_core::sql::RawRow;
 use tandem_core::wire::ServerMsg;
 use tandem_core::{Api, Client, Ctx, Event, Result};
-use tandem_schema::{Bool, Sql, Table, TableDef, Text};
-use tandem_sync::{SyncEngine, SyncTable};
+use tandem_schema::{Column, Sql, Table, TableDef};
+use tandem_sync::{SyncEngine, SyncTable, queries, sync, writes};
 
 #[derive(Clone)]
 struct Owner(String);
@@ -16,14 +16,12 @@ struct Notes;
 
 impl TableDef for Notes {
     fn table_def() -> Table {
-        let mut t = Table::new("notes")
-            .column::<Text>("id")
-            .column::<Text>("owner")
-            .column::<Text>("body")
-            .column::<Bool>("done")
-            .primary_key("id");
-        t.columns[3].default = Some("0".into());
-        t
+        Table::new("notes")
+            .column::<String>("id")
+            .column::<String>("owner")
+            .column::<String>("body")
+            .with(Column::of::<bool>("done").default("0"))
+            .primary_key("id")
     }
 }
 
@@ -47,9 +45,9 @@ fn api() -> Api {
 
 fn ops_for(engine: &SyncEngine) -> Api {
     Api::new()
-        .add(engine.sync::<Notes>())
-        .add(engine.queries::<Notes>())
-        .add(engine.writes::<Notes>())
+        .add(sync::<Notes>(engine))
+        .add(queries::<Notes>(engine))
+        .add(writes::<Notes>(engine))
 }
 
 fn table(db: Connection) -> Connection {

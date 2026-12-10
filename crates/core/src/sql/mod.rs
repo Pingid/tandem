@@ -16,8 +16,7 @@ use tandem_schema::{Column, Logical, Table, Ty};
 
 use crate::Result;
 
-mod filter;
-pub use filter::Filter;
+pub use tandem_schema::Filter;
 
 mod plan;
 pub use plan::{Dir, Plan};

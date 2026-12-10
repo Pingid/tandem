@@ -12,13 +12,13 @@
 //!
 //! ```ignore
 //! use tandem::op::{query, mutation, view};
-//! use tandem::sync::SyncEngine;
+//! use tandem::sync::{SyncEngine, sync};
 //!
 //! let engine = SyncEngine::new();
 //! let ops = tandem::Api::new()
 //!     .add(query::<Movies>())
 //!     .add(view::<MyMovies>())
-//!     .add(engine.sync::<Media>());
+//!     .add(sync::<Media>(&engine));
 //! ```
 
 pub use tandem_core::*;

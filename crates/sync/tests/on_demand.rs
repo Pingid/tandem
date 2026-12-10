@@ -6,8 +6,8 @@ use tandem_core::rusqlite::Connection;
 use tandem_core::sql::RawRow;
 use tandem_core::wire::{ClientMsg, ServerMsg};
 use tandem_core::{Api, Client, Ctx, Filter, Result};
-use tandem_schema::{Bool, Sql, Table, TableDef, Text};
-use tandem_sync::{OnDemandTable, SyncEngine, SyncRequest};
+use tandem_schema::{Column, Sql, Table, TableDef};
+use tandem_sync::{OnDemandTable, SyncEngine, SyncRequest, on_demand, queries, writes};
 
 #[derive(Clone)]
 struct Me(String);
@@ -16,14 +16,12 @@ struct Docs;
 
 impl TableDef for Docs {
     fn table_def() -> Table {
-        let mut t = Table::new("docs")
-            .column::<Text>("id")
-            .column::<Text>("owner")
-            .column::<Text>("title")
-            .column::<Bool>("shared")
-            .primary_key("id");
-        t.columns[3].default = Some("0".into());
-        t
+        Table::new("docs")
+            .column::<String>("id")
+            .column::<String>("owner")
+            .column::<String>("title")
+            .with(Column::of::<bool>("shared").default("0"))
+            .primary_key("id")
     }
 }
 
@@ -45,9 +43,9 @@ impl OnDemandTable for Docs {
 fn api() -> Api {
     let engine = SyncEngine::new();
     Api::new()
-        .add(engine.on_demand::<Docs>())
-        .add(engine.queries::<Docs>())
-        .add(engine.writes::<Docs>())
+        .add(on_demand::<Docs>(&engine))
+        .add(queries::<Docs>(&engine))
+        .add(writes::<Docs>(&engine))
 }
 
 fn table(db: Connection) -> Connection {

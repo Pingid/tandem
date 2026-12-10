@@ -13,7 +13,7 @@ use crate::Result;
 use crate::sql::{Filter, Plan};
 use crate::wire::{ClientMsg, ServerMsg};
 
-/// Something that registers ops: `api.add(engine.sync::<Media>())`.
+/// Something that registers ops: `api.add(sync::<Media>(&engine))`.
 /// Closures `FnOnce(Api) -> Api` are parts too.
 pub trait Part {
     fn add_to(self, api: Api) -> Api;

@@ -5,8 +5,8 @@ use serde_json::{Value as Json, json};
 use tandem_core::rusqlite::{Connection, params};
 use tandem_core::wire::{ClientMsg, ServerMsg};
 use tandem_core::{Api, Client, Ctx, Event, Result};
-use tandem_schema::{Bool, Integer, Sql, Table, TableDef, Text};
-use tandem_sync::{SyncEngine, SyncTable};
+use tandem_schema::{Sql, Table, TableDef};
+use tandem_sync::{SyncEngine, SyncTable, queries, sync};
 
 struct Owner(String);
 
@@ -15,11 +15,11 @@ struct People;
 impl TableDef for People {
     fn table_def() -> Table {
         Table::new("people")
-            .column::<Integer>("id")
-            .column::<Text>("owner")
-            .column::<Text>("name")
-            .column::<Text>("role")
-            .column::<Bool>("active")
+            .column::<i64>("id")
+            .column::<String>("owner")
+            .column::<String>("name")
+            .column::<String>("role")
+            .column::<bool>("active")
             .primary_key("id")
     }
 }
@@ -36,8 +36,8 @@ impl SyncTable for People {
 fn api() -> Api {
     let engine = SyncEngine::new();
     Api::new()
-        .add(engine.sync::<People>())
-        .add(engine.queries::<People>())
+        .add(sync::<People>(&engine))
+        .add(queries::<People>(&engine))
 }
 
 struct World {
@@ -189,8 +189,8 @@ fn the_server_refuses_table_queries() {
 }
 
 #[test]
-#[should_panic(expected = "part engine.sync")]
+#[should_panic(expected = "add `sync` or `on_demand`")]
 fn queries_need_the_table_synced() {
     let engine = SyncEngine::new();
-    let _ = Api::new().add(engine.queries::<People>());
+    let _ = Api::new().add(queries::<People>(&engine));
 }

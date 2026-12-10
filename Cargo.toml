@@ -13,16 +13,18 @@ name = "tandem"
 
 [dependencies]
 tandem-core = { path = "crates/core" }
-tandem-schema = { path = "crates/schema" }
+tandem-schema = { path = "crates/schema", default-features = false, features = ["json", "ts"] }
 tandem-sync = { path = "crates/sync", optional = true }
 tandem-wasm = { path = "crates/wasm", optional = true }
 
 [features]
-default = ["sync"]
+default = ["sync", "macros"]
 # `tandem::sync`: local-first table sync.
 sync = ["dep:tandem-sync"]
 # `tandem::wasm`: the JS-facing client, for an app's own wasm crate. Compiles
 # to nothing off wasm32, so enabling it in a native build is harmless.
 wasm = ["dep:tandem-wasm"]
+# `tandem::schema::table!`: declare a table, its row and its columns at once.
+macros = ["tandem-schema/macros"]
 # TypeScript generation (`Api::ts`).
 ts = ["tandem-core/ts", "tandem-sync?/ts"]
