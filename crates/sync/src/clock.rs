@@ -140,10 +140,16 @@ pub fn cells<'t>(t: &'t Table, scope: Option<&str>) -> impl Iterator<Item = &'t 
         .filter(move |c| Some(*c) != scope && !t.pk.0.iter().any(|k| k == c))
 }
 
-/// A row's clock scope, in SQL: its scope column, or `''` (on-demand).
+/// The clock scope of rows every scope shares: those with a NULL scope, in a
+/// table whose scope column is nullable. What [`crate::SyncEngine::changed_scopes`]
+/// names when one changed: tell everyone.
+pub const SHARED_SCOPE: &str = "*";
+
+/// A row's clock scope, in SQL: its scope column ([`SHARED_SCOPE`] if NULL),
+/// or `''` (on-demand).
 fn scope_sql(scope: Option<&str>, prefix: &str) -> String {
     match scope {
-        Some(col) => format!("{prefix}{}", quote(col)),
+        Some(col) => format!("coalesce({prefix}{}, {})", quote(col), lit(SHARED_SCOPE)),
         None => "''".into(),
     }
 }

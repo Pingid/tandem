@@ -14,7 +14,7 @@ use tandem_core::sql::table_write::{by_key, insert, key_filter, update_row};
 use tandem_core::sql::{Filter, Plan, RawRow, delete_keys};
 use tandem_core::{Ctx, Result};
 
-use super::clock::{self, COUNTER_BITS, MAX_DRIFT_MS, ROW};
+use super::clock::{self, COUNTER_BITS, MAX_DRIFT_MS, ROW, SHARED_SCOPE};
 use super::engine::{Interest, Keys, SyncedTable};
 
 /// One cell's latest value and who wrote it. For `col: "__row"`, `value` is
@@ -28,6 +28,10 @@ pub struct Change {
     pub value: Json,
     pub hlc: i64,
     pub site: String,
+    /// A row every scope shares (its scope is NULL), not the receiver's own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[cfg_attr(feature = "ts", ts(as = "Option<bool>", optional))]
+    pub shared: bool,
 }
 
 /// Changes from `site`, up to its version `until`.
@@ -57,6 +61,13 @@ pub struct Scoped {
     pub scope: String,
 }
 
+impl Scoped {
+    /// The clock scope of this side's rows, or of the shared ones.
+    fn clock_scope(&self, shared: bool) -> &str {
+        if shared { SHARED_SCOPE } else { &self.scope }
+    }
+}
+
 /// Every cell in `tables`' scopes changed after `since`, except ones that
 /// came from `skip_via` (they'd only echo back). `on_demand`: include those
 /// tables too (a client's push); a server's pull sends them by interest.
@@ -72,30 +83,43 @@ pub fn collect(
     let mut changes = vec![];
     for s in tables.iter().filter(|s| on_demand || !s.table.on_demand()) {
         let t = &s.table.table;
+        // This scope's cells, and the shared rows' if the table has them.
         let mut stmt = db.prepare(
-            "SELECT pk, col, hlc, site FROM _sync_clock
-             WHERE tbl = ?1 AND scope = ?2 AND ver > ?3 AND ver <= ?4 AND (via IS NULL OR via IS NOT ?5)
+            "SELECT pk, col, hlc, site, scope = ?6 FROM _sync_clock
+             WHERE tbl = ?1 AND scope IN (?2, ?6) AND ver > ?3 AND ver <= ?4
+               AND (via IS NULL OR via IS NOT ?5)
              ORDER BY ver",
         )?;
         let cells = stmt
-            .query_map(params![t.name, s.scope, since, until, skip_via], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<(String, String, i64, String)>>>()?;
-        let mut rows: HashMap<String, Option<RawRow>> = HashMap::new();
-        for (pk_text, col, hlc, site) in cells {
+            .query_map(
+                params![
+                    t.name,
+                    s.scope,
+                    since,
+                    until,
+                    skip_via,
+                    s.clock_scope(s.table.shared)
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        s.table.shared && r.get::<_, bool>(4)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<(String, String, i64, String, bool)>>>()?;
+        let mut rows: HashMap<(bool, String), Option<RawRow>> = HashMap::new();
+        for (pk_text, col, hlc, site, shared) in cells {
             let pk: Vec<Json> = serde_json::from_str(&pk_text)?;
-            let row = match rows.get(&pk_text) {
+            let row = match rows.get(&(shared, pk_text.clone())) {
                 Some(r) => r.clone(),
                 None => {
                     // Same key in another scope is not this scope's row.
-                    let r = by_key(db, t, &pk)?.filter(|r| in_scope(s, r));
-                    rows.insert(pk_text.clone(), r.clone());
+                    let r = by_key(db, t, &pk)?.filter(|r| holds(s, r, shared));
+                    rows.insert((shared, pk_text.clone()), r.clone());
                     r
                 }
             };
@@ -112,6 +136,7 @@ pub fn collect(
                 value,
                 hlc,
                 site,
+                shared,
             });
         }
     }
@@ -141,6 +166,9 @@ pub fn apply(
         if c.col != ROW && !clock::cells(&s.table.table, s.table.scope_col).any(|x| x == c.col) {
             bail!("sync: {:?} has no synced column {:?}", c.table, c.col);
         }
+        if c.shared && !s.table.shared {
+            bail!("sync: {:?} has no shared rows", c.table);
+        }
     }
     let now = clock::now_ms(db)?;
     let newest = set.changes.iter().map(|c| c.hlc).max().unwrap_or(0);
@@ -155,11 +183,16 @@ pub fn apply(
     )?;
     let (_, ver) = clock::tick(db)?;
 
-    // Rows, in order of first appearance.
-    let mut order: Vec<(String, String)> = vec![];
-    let mut rows: HashMap<(String, String), Vec<&Change>> = HashMap::new();
+    // Rows, in order of first appearance. A shared row and this scope's row
+    // with the same key (one deleted, the other inserted) stay apart.
+    let mut order: Vec<(String, String, bool)> = vec![];
+    let mut rows: HashMap<(String, String, bool), Vec<&Change>> = HashMap::new();
     for c in &set.changes {
-        let k = (c.table.clone(), Json::from(c.pk.clone()).to_string());
+        let k = (
+            c.table.clone(),
+            Json::from(c.pk.clone()).to_string(),
+            c.shared,
+        );
         if !rows.contains_key(&k) {
             order.push(k.clone());
         }
@@ -170,7 +203,8 @@ pub fn apply(
         for k in order {
             let changes = &rows[&k];
             let s = scoped(tables, &k.0)?;
-            let (t, scope_col) = (&s.table.table, s.table.scope_col);
+            let (t, scope_col, shared) = (&s.table.table, s.table.scope_col, k.2);
+            let clock_scope = s.clock_scope(shared);
             let pk = &changes[0].pk;
 
             // The cells where the incoming value wins.
@@ -179,7 +213,7 @@ pub fn apply(
                 let ours: Option<(i64, String)> = db
                     .query_row(
                         "SELECT hlc, site FROM _sync_clock WHERE tbl = ? AND scope = ? AND pk = ? AND col = ?",
-                        params![t.name, s.scope, k.1, c.col],
+                        params![t.name, clock_scope, k.1, c.col],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
@@ -200,7 +234,12 @@ pub fn apply(
             let mut row = current.clone().unwrap_or_else(|| {
                 let mut r = RawRow::new();
                 if let Some(col) = scope_col {
-                    r.insert(col.into(), s.scope.clone().into());
+                    let scope = if shared {
+                        Json::Null
+                    } else {
+                        s.scope.clone().into()
+                    };
+                    r.insert(col.into(), scope);
                 }
                 for (col, v) in t.pk.0.iter().zip(pk) {
                     r.insert(col.clone(), v.clone());
@@ -222,7 +261,8 @@ pub fn apply(
             // inside a savepoint, so a refused write is undone).
             let mut after: Option<Filter> = None;
             if let Some(cx) = check {
-                let refused = if current.as_ref().is_some_and(|r| !in_scope(s, r)) {
+                // Shared rows are the server's to write.
+                let refused = if shared || current.as_ref().is_some_and(|r| !holds(s, r, false)) {
                     true
                 } else if let Some(writable) = s.table.writable {
                     let w = writable(cx)?;
@@ -263,7 +303,16 @@ pub fn apply(
                 db.execute(
                     "INSERT OR REPLACE INTO _sync_clock (tbl, scope, pk, col, hlc, site, via, ver)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    params![t.name, s.scope, k.1, c.col, c.hlc, c.site, set.site, ver],
+                    params![
+                        t.name,
+                        clock_scope,
+                        k.1,
+                        c.col,
+                        c.hlc,
+                        c.site,
+                        set.site,
+                        ver
+                    ],
                 )?;
             }
             merged.applied += winners.len();
@@ -297,23 +346,26 @@ pub fn prune(
         for s in tables.iter().filter(|s| !s.table.on_demand()) {
             let t = &s.table.table;
             let scope_col = s.table.scope_col.expect("scoped table");
-            let local: Vec<String> = db
+            let col = tandem_core::sql::quote(scope_col);
+            let local: Vec<(String, bool)> = db
                 .prepare(&format!(
-                    "SELECT {} FROM {} WHERE {} = ?",
+                    "SELECT {}, {col} IS NULL FROM {} WHERE {col} = ?1 OR (?2 AND {col} IS NULL)",
                     clock::pk_json(t, ""),
                     tandem_core::sql::quote(&t.name),
-                    tandem_core::sql::quote(scope_col)
                 ))?
-                .query_map([&s.scope], |r| r.get(0))?
+                .query_map(params![s.scope, s.table.shared], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
                 .collect::<rusqlite::Result<_>>()?;
-            for pk in local {
+            for (pk, shared) in local {
                 if alive.contains(&(t.name.clone(), pk.clone())) {
                     continue;
                 }
+                let clock_scope = s.clock_scope(shared);
                 let unpushed: bool = db.query_row(
                     "SELECT EXISTS (SELECT 1 FROM _sync_clock WHERE tbl = ? AND scope = ? AND pk = ?
                          AND via IS NULL AND ver > ?)",
-                    params![t.name, s.scope, pk, acked],
+                    params![t.name, clock_scope, pk, acked],
                     |r| r.get(0),
                 )?;
                 if unpushed {
@@ -323,7 +375,7 @@ pub fn prune(
                 delete_keys(db, t, std::slice::from_ref(&key))?;
                 db.execute(
                     "DELETE FROM _sync_clock WHERE tbl = ? AND scope = ? AND pk = ?",
-                    params![t.name, s.scope, pk],
+                    params![t.name, clock_scope, pk],
                 )?;
                 if !touched.contains(&t.name) {
                     touched.push(t.name.clone());
@@ -355,9 +407,14 @@ pub fn restamp(
     for (table, pk, cols) in rejected {
         let s = scoped(tables, table)?;
         let t = &s.table.table;
-        let visible = match s.table.readable {
-            Some(readable) => matches(db, t, pk, &readable(cx)?)?,
-            None => by_key(db, t, pk)?.is_some_and(|r| in_scope(s, &r)),
+        // A refused shared row is re-sent as shared: every client has it.
+        let (visible, shared) = match s.table.readable {
+            Some(readable) => (matches(db, t, pk, &readable(cx)?)?, false),
+            None => match by_key(db, t, pk)? {
+                Some(r) if holds(s, &r, false) => (true, false),
+                Some(r) if holds(s, &r, true) => (true, true),
+                _ => (false, false),
+            },
         };
         let cols: Vec<&str> = match (visible, s.table.on_demand()) {
             // Ours: re-send what we hold.
@@ -375,7 +432,7 @@ pub fn restamp(
                  VALUES (?, ?, ?, ?, ?, ?, NULL, ?)",
                 params![
                     table,
-                    s.scope,
+                    s.clock_scope(shared),
                     Json::from(pk.clone()).to_string(),
                     col,
                     hlc,
@@ -467,6 +524,7 @@ pub fn collect_interest(
                     value,
                     hlc,
                     site,
+                    shared: false,
                 });
             }
         }
@@ -474,11 +532,14 @@ pub fn collect_interest(
     Ok(out)
 }
 
-/// A row is in its scope (always, for on-demand tables: they have none).
-fn in_scope(s: &Scoped, row: &RawRow) -> bool {
-    match s.table.scope_col {
-        Some(col) => row.get(col).and_then(Json::as_str) == Some(&s.scope),
-        None => true,
+/// A row is this side's own (`shared: false`: its scope is ours), or a shared
+/// one (its scope is NULL, in a table that has shared rows). On-demand tables
+/// have no scope: their rows are always "own".
+fn holds(s: &Scoped, row: &RawRow, shared: bool) -> bool {
+    match (s.table.scope_col, shared) {
+        (None, shared) => !shared,
+        (Some(col), false) => row.get(col).and_then(Json::as_str) == Some(&s.scope),
+        (Some(col), true) => s.table.shared && row.get(col).is_none_or(Json::is_null),
     }
 }
 

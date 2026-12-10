@@ -5,7 +5,11 @@ export type AddMedia = { id: string, kind: number, title: string, };
  * One cell's latest value and who wrote it. For `col: "__row"`, `value` is
  * whether the row exists.
  */
-export type Change = { table: string, pk: Array<JsonValue>, col: string, value: JsonValue, hlc: number, site: string, };
+export type Change = { table: string, pk: Array<JsonValue>, col: string, value: JsonValue, hlc: number, site: string, 
+/**
+ * A row every scope shares (its scope is NULL), not the receiver's own.
+ */
+shared?: boolean, };
 /**
  * Changes from `site`, up to its version `until`.
  */

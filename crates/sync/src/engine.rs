@@ -29,6 +29,7 @@ use tandem_core::sql::{Filter, Plan, RawRow};
 use tandem_core::{Api, Ctx, Part, Result, Side, Watch};
 
 use super::changes::{self, ChangeSet, Scoped};
+use super::clock::SHARED_SCOPE;
 use super::{OnDemandTable, SyncTable, clock, interest};
 
 /// Keys of an on-demand table, each as its primary key values.
@@ -160,6 +161,9 @@ pub(crate) struct SyncedTable {
     pub table: Table,
     /// The scope column; `None` for an on-demand table (clock scope `''`).
     pub scope_col: Option<&'static str>,
+    /// The scope column is nullable: rows with NULL in it are every scope's
+    /// (clock scope [`SHARED_SCOPE`]), and read-only to clients.
+    pub shared: bool,
     pub scope: fn(&Ctx) -> Result<String>,
     pub validate: fn(&Ctx, &RawRow) -> Result<()>,
     /// On-demand tables: the rows `cx` may read, and write.
@@ -246,8 +250,14 @@ impl SyncEngine {
             .unwrap()
             .iter()
             .map(|t| {
+                let scope = (t.scope)(cx)?;
+                anyhow::ensure!(
+                    !(t.shared && scope == SHARED_SCOPE),
+                    "sync: {:?}: scope {SHARED_SCOPE:?} is the shared rows'",
+                    t.table.name
+                );
                 Ok(Scoped {
-                    scope: (t.scope)(cx)?,
+                    scope,
                     table: t.clone(),
                 })
             })
@@ -318,7 +328,8 @@ impl SyncEngine {
     }
 
     /// The scopes with changes after `since` (a [`SyncEngine::version`]):
-    /// tell their other connections `ServerMsg::Changed`.
+    /// tell their other connections `ServerMsg::Changed`. [`SHARED_SCOPE`]
+    /// among them: a shared row changed, so tell everyone.
     ///
     /// ```ignore
     /// let before = SyncEngine::version(&db)?;
@@ -472,9 +483,11 @@ pub fn sync<T: SyncTable>(engine: &SyncEngine) -> impl Part + use<T> {
                 "table {:?} synced twice",
                 table.name
             );
+            let shared = table.col(T::SCOPE).is_some_and(|c| c.nullable);
             tables.push(SyncedTable {
                 table,
                 scope_col: Some(T::SCOPE),
+                shared,
                 scope: T::scope,
                 validate: T::validate,
                 readable: None,
@@ -512,6 +525,7 @@ pub fn on_demand<T: OnDemandTable>(engine: &SyncEngine) -> impl Part + use<T> {
             tables.push(SyncedTable {
                 table: table.clone(),
                 scope_col: None,
+                shared: false,
                 scope: |_| Ok(String::new()),
                 validate: T::validate,
                 readable: Some(T::readable),

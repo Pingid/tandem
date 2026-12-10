@@ -48,6 +48,7 @@ mod engine;
 pub use engine::*;
 
 pub use changes::{Change, ChangeSet};
+pub use clock::SHARED_SCOPE;
 
 mod query;
 pub use query::{queries, query_op};
@@ -89,6 +90,12 @@ pub trait OnDemandTable: TableDef + 'static {
 pub trait SyncTable: TableDef + 'static {
     /// The column holding each row's scope: who it belongs to (a user id,
     /// say). Set when the row is created; never changes.
+    ///
+    /// If the column is nullable, a row with NULL in it is shared: every
+    /// client pulls it, and only the server writes it (with its own SQL;
+    /// clients' changes to it are refused). Its changes show in
+    /// [`SyncEngine::changed_scopes`] as [`SHARED_SCOPE`], which no
+    /// scope may then be.
     const SCOPE: &'static str;
 
     /// Whose rows `cx` syncs. On the server `cx` comes from authentication,

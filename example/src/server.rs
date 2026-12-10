@@ -20,7 +20,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use tandem::op::Op;
 use tandem::rusqlite::Connection;
-use tandem::sync::{SyncEngine, SyncRequest};
+use tandem::sync::{SHARED_SCOPE, SyncEngine, SyncRequest};
 use tandem::wire::{ClientMsg, ServerMsg};
 use tandem::{Api, Ctx};
 use tokio::sync::mpsc;
@@ -120,7 +120,8 @@ impl App {
         // Media is scoped by user id, so a scope is a user; docs go by interest.
         let push = serde_json::to_string(&ServerMsg::Changed).expect("serializes");
         for (id, s) in self.sockets.lock().unwrap().iter() {
-            let concerned = scopes.contains(&s.user) || rows.iter().any(|r| s.interest.contains(r));
+            let concerned = scopes.iter().any(|x| *x == s.user || x == SHARED_SCOPE)
+                || rows.iter().any(|r| s.interest.contains(r));
             if Some(*id) != from && concerned {
                 let _ = s.out.send(push.clone());
             }
