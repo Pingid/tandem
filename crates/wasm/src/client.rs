@@ -77,7 +77,7 @@ impl JsClient {
 
     /// Run a registered query against the local cache, synchronously.
     #[wasm_bindgen(js_name = queryLocal)]
-    pub fn query_local(&self, op: &str, args: JsValue) -> Result<JsValue, JsError> {
+    pub fn query_local(&mut self, op: &str, args: JsValue) -> Result<JsValue, JsError> {
         to_js(
             &self
                 .inner

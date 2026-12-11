@@ -81,7 +81,7 @@
         ul.classList.remove("flash"); void ul.offsetWidth; ul.classList.add("flash");
         document.getElementById(countId).textContent = `${rows.length} rows`;
       };
-      live.listen(render);
+      live.sub(render);
       render(); // cached rows, synchronously
       log(`view ${op}: ${live.rows.length} cached rows`);
       return () => live.close();

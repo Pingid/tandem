@@ -4,16 +4,24 @@
 //   deno run --allow-net --allow-read example/web/wasm/eg.ts
 
 import init, { open } from "./pkg/tandem_example_wasm.js";
-import { httpTransport, local, type Client, type Live } from "../tandem/client.ts";
+import {
+  httpTransport,
+  local,
+  type Client,
+  type Live,
+} from "../tandem/client.ts";
 import type { Api } from "../tandem/api.gen.ts";
 
 await init();
-const db = local<Api>(await open("alice", {}), httpTransport("http://127.0.0.1:3001/rpc", { "x-user": "alice" }));
+const db = local<Api>(
+  await open("alice", {}),
+  httpTransport("http://127.0.0.1:3001/rpc", { "x-user": "alice" }),
+);
 db.onEvent = (ev) => console.log("event", ev);
 
 const nextChange = <R>(live: Live<R>) =>
   new Promise<void>((resolve) => {
-    const stop = live.listen(() => (stop(), resolve()));
+    const stop = live.sub(() => (stop(), resolve()));
   });
 
 // A view: fetched from the server, cached, kept current.
@@ -25,10 +33,21 @@ console.log("fresh", titles);
 
 // `call` resolves on `done`; the refresh it triggers lands after.
 const refreshed = nextChange(mine);
-const out: null = await db.call("media.add", { id: crypto.randomUUID(), kind: 0, title: "From Deno" });
+const out: null = await db.call("media.add", {
+  id: crypto.randomUUID(),
+  kind: 0,
+  title: "From Deno",
+});
 await refreshed;
-console.log("after add", out, mine.rows.map((m) => m.title));
-console.log("local query", (await db.call("media.movies", {}, { local: true })).map((m) => m.title));
+console.log(
+  "after add",
+  out,
+  mine.rows.map((m) => m.title),
+);
+console.log(
+  "local query",
+  (await db.call("media.movies", {}, { local: true })).map((m) => m.title),
+);
 mine.close();
 
 const removed: boolean = await db.call("media.remove", { id: "nope" });
@@ -53,9 +72,21 @@ const [updated] = await db.media.update({ id }, { title: "Rewritten" });
 await db.media.upsert({ id, title: "Upserted" });
 const row = await db.media.query({ select: ["title"], where: { id } });
 const gone = await db.media.delete({ id });
-console.log("writes", inserted!.title, updated!.title, row[0]!.title, "deleted", gone);
+console.log(
+  "writes",
+  inserted!.title,
+  updated!.title,
+  row[0]!.title,
+  "deleted",
+  gone,
+);
 try {
-  await db.media.insert({ id: crypto.randomUUID(), user_id: "bob", kind: 0, title: "Not mine" });
+  await db.media.insert({
+    id: crypto.randomUUID(),
+    user_id: "bob",
+    kind: 0,
+    title: "Not mine",
+  });
 } catch (e) {
   console.log("refused:", (e as Error).message);
 }

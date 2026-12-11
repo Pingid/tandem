@@ -5,7 +5,7 @@
 //   const db = await open<Api>({ name: `media-${user}`, worker: () => new Worker(...), params: { user } });
 //
 //   const movies = db.media.live({ where: { kind: 0 }, orderBy: { title: "asc" } });
-//   movies.listen(() => render(movies.rows));        // movies.close() when done
+//   movies.sub(() => render(movies.rows));        // movies.close() when done
 //
 //   await db.media.insert({ id, kind: 0, title: "Alien" });
 //   await db.media.update({ id }, { title: "Alien³" });
@@ -13,7 +13,14 @@
 //   const rows = await db.sql<{ n: number }>`SELECT count(*) AS n FROM media WHERE kind = ${kind}`;
 //   db.refresh();                                    // now, rather than in the background
 
-import { Host, type Backend, type BackendEvent, type ClientEvent, type ClientLike, type Transport } from "./host.ts";
+import {
+  Host,
+  type Backend,
+  type BackendEvent,
+  type ClientEvent,
+  type ClientLike,
+  type Transport,
+} from "./host.ts";
 import {
   getOp,
   queryOp,
@@ -24,31 +31,76 @@ import {
   type Where,
   type Written,
 } from "./query.ts";
-import { HOST, channelPort, hold, locks, tabLock, type ChannelMsg } from "./channel.ts";
+import {
+  HOST,
+  channelPort,
+  hold,
+  locks,
+  tabLock,
+  type ChannelMsg,
+} from "./channel.ts";
 import { connect as rpc, disconnect, type Port, type Remote } from "./rpc.ts";
 
-export { httpTransport, webSocketTransport, type Backend, type ClientEvent, type ClientLike, type Transport } from "./host.ts";
-export type { Cond, Dir, OrderBy, Selected, TableQuery, Upsert, Where, Written } from "./query.ts";
+export {
+  httpTransport,
+  webSocketTransport,
+  type Backend,
+  type ClientEvent,
+  type ClientLike,
+  type Transport,
+} from "./host.ts";
+export type {
+  Cond,
+  Dir,
+  OrderBy,
+  Selected,
+  TableQuery,
+  Upsert,
+  Where,
+  Written,
+} from "./query.ts";
 
 /** What every app's generated `Api` looks like. */
 export type ApiShape = {
   views: Record<string, { args: unknown; row: unknown }>;
   calls: Record<string, { args: unknown; output: unknown; mutation: boolean }>;
   /** Synced tables with a query op (`engine.queries`) or a write op (`engine.writes`), by name. */
-  tables: Record<string, { row: unknown; insert: unknown; key: string; query: boolean; write: boolean; get: boolean }>;
+  tables: Record<
+    string,
+    {
+      row: unknown;
+      insert: unknown;
+      key: string;
+      query: boolean;
+      write: boolean;
+      get: boolean;
+    }
+  >;
   /** Whether the api has `tandem::sql()`: `db.sql`. */
   sql: boolean;
 };
 
 export type ViewName<O extends ApiShape> = keyof O["views"] & string;
 export type CallName<O extends ApiShape> = keyof O["calls"] & string;
-export type Row<O extends ApiShape, K extends ViewName<O>> = O["views"][K]["row"];
+export type Row<
+  O extends ApiShape,
+  K extends ViewName<O>,
+> = O["views"][K]["row"];
 type AnyTable<O extends ApiShape> = keyof O["tables"] & string;
-export type TableRow<O extends ApiShape, T extends AnyTable<O>> = O["tables"][T]["row"];
+export type TableRow<
+  O extends ApiShape,
+  T extends AnyTable<O>,
+> = O["tables"][T]["row"];
 /** A row to insert: columns filled in for you (scope, defaults, nullable) are optional. */
-export type TableInsert<O extends ApiShape, T extends AnyTable<O>> = O["tables"][T]["insert"];
+export type TableInsert<
+  O extends ApiShape,
+  T extends AnyTable<O>,
+> = O["tables"][T]["insert"];
 /** The primary key's column names. */
-export type TableKey<O extends ApiShape, T extends AnyTable<O>> = O["tables"][T]["key"] & keyof TableRow<O, T>;
+export type TableKey<
+  O extends ApiShape,
+  T extends AnyTable<O>,
+> = O["tables"][T]["key"] & keyof TableRow<O, T>;
 
 /** Where sync stands (`status()`). */
 export type Status = { unsynced: number; synced: boolean };
@@ -61,28 +113,33 @@ export type Status = { unsynced: number; synced: boolean };
  * `useSyncExternalStore(h.subscribe, h.getSnapshot)`.
  */
 export class Live<R> {
-  #get: () => readonly R[];
+  get: () => readonly R[];
+
   #listen: (cb: () => void) => () => void;
   #close: () => void;
 
   /** @internal Made by the client. */
-  constructor(get: () => readonly R[], listen: (cb: () => void) => () => void, close: () => void) {
-    this.#get = get;
+  constructor(
+    get: () => readonly R[],
+    listen: (cb: () => void) => () => void,
+    close: () => void,
+  ) {
+    this.get = get;
     this.#listen = listen;
     this.#close = close;
   }
 
   get rows(): readonly R[] {
-    return this.#get();
+    return this.get();
   }
 
   /** Called after every change. Returns the unlisten function. */
-  listen(cb: () => void): () => void {
+  sub(cb: () => void): () => void {
     return this.#listen(cb);
   }
 
   /** `listen` and `rows`, as `useSyncExternalStore` wants them (pre-bound). */
-  readonly subscribe = (cb: () => void) => this.listen(cb);
+  readonly subscribe = (cb: () => void) => this.sub(cb);
   readonly getSnapshot = () => this.rows;
 
   /** Stop: no more changes, and the client forgets the query. */
@@ -93,16 +150,25 @@ export class Live<R> {
 
 // `using rows = db.media.live(...)` where the runtime has explicit resource management.
 const dispose = (Symbol as { dispose?: symbol }).dispose;
-if (dispose) Object.defineProperty(Live.prototype, dispose, { value(this: Live<unknown>) { this.close(); } });
+if (dispose)
+  Object.defineProperty(Live.prototype, dispose, {
+    value(this: Live<unknown>) {
+      this.close();
+    },
+  });
 
 // ---- tables ------------------------------------------------------------------------
 
 /** Reads on a synced table with `engine.queries`: from the client's own SQLite. */
 export type ReadTable<R> = {
   /** The matching rows, once. `select` narrows the row type. */
-  query<const S extends keyof R = keyof R>(q?: TableQuery<R, S>): Promise<Selected<R, S>[]>;
+  query<const S extends keyof R = keyof R>(
+    q?: TableQuery<R, S>,
+  ): Promise<Selected<R, S>[]>;
   /** The matching rows, kept current: re-run on every change to the table. */
-  live<const S extends keyof R = keyof R>(q?: TableQuery<R, S>): Live<Selected<R, S>>;
+  live<const S extends keyof R = keyof R>(
+    q?: TableQuery<R, S>,
+  ): Live<Selected<R, S>>;
 };
 
 /** Writes on a synced table with `engine.writes`: to the client's own SQLite, synced in the background. */
@@ -127,16 +193,21 @@ export type GetTable<R, K extends keyof R> = {
   get(key: Pick<R, K>): Live<R>;
 };
 
-type TableOps<O extends ApiShape, T extends AnyTable<O>> = (O["tables"][T]["get"] extends true
+type TableOps<
+  O extends ApiShape,
+  T extends AnyTable<O>,
+> = (O["tables"][T]["get"] extends true
   ? GetTable<TableRow<O, T>, TableKey<O, T>>
   : {}) &
-  (O["tables"][T]["query"] extends true
-  ? ReadTable<TableRow<O, T>>
-  : {}) &
-  (O["tables"][T]["write"] extends true ? WriteTable<TableRow<O, T>, TableInsert<O, T>, TableKey<O, T>> : {});
+  (O["tables"][T]["query"] extends true ? ReadTable<TableRow<O, T>> : {}) &
+  (O["tables"][T]["write"] extends true
+    ? WriteTable<TableRow<O, T>, TableInsert<O, T>, TableKey<O, T>>
+    : {});
 
 /** `db.media`, `db.people`, ...: one object per synced table. */
-export type Tables<O extends ApiShape> = { readonly [T in AnyTable<O>]: TableOps<O, T> };
+export type Tables<O extends ApiShape> = {
+  readonly [T in AnyTable<O>]: TableOps<O, T>;
+};
 
 // ---- sql ---------------------------------------------------------------------------
 
@@ -144,7 +215,13 @@ export type Tables<O extends ApiShape> = { readonly [T in AnyTable<O>]: TableOps
 export const SQL_OP = "sql";
 
 /** A parameter: arrays and objects bind as JSON text, booleans as 1/0. */
-export type SqlValue = string | number | boolean | null | readonly unknown[] | { readonly [k: string]: unknown };
+export type SqlValue =
+  | string
+  | number
+  | boolean
+  | null
+  | readonly unknown[]
+  | { readonly [k: string]: unknown };
 
 /**
  * Any read-only SQL against the client's own SQLite, as a tagged template:
@@ -157,13 +234,22 @@ export type SqlValue = string | number | boolean | null | readonly unknown[] | {
  */
 export type Sql = {
   /** The rows, once. */
-  <R = Record<string, unknown>>(strings: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>;
+  <R = Record<string, unknown>>(
+    strings: TemplateStringsArray,
+    ...values: SqlValue[]
+  ): Promise<R[]>;
   /** The rows, kept current: re-run whenever a table the query reads changes. */
-  live<R = Record<string, unknown>>(strings: TemplateStringsArray, ...values: SqlValue[]): Live<R>;
+  live<R = Record<string, unknown>>(
+    strings: TemplateStringsArray,
+    ...values: SqlValue[]
+  ): Live<R>;
 };
 
 /** The op's args: the text with `?1`, `?2`, ... for the values. */
-export const sqlArgs = (strings: TemplateStringsArray, values: readonly SqlValue[]) => ({
+export const sqlArgs = (
+  strings: TemplateStringsArray,
+  values: readonly SqlValue[],
+) => ({
   sql: strings.reduce((text, part, i) => `${text}?${i}${part}`),
   params: values,
 });
@@ -177,7 +263,8 @@ export type Client<O extends ApiShape = ApiShape> = ClientCore<O> &
 
 const EMPTY: readonly never[] = Object.freeze([]);
 
-const list = <T>(x: T | readonly T[]): readonly T[] => (Array.isArray(x) ? x : [x]) as readonly T[];
+const list = <T>(x: T | readonly T[]): readonly T[] =>
+  (Array.isArray(x) ? x : [x]) as readonly T[];
 
 /**
  * The client's methods. Get one from `open` (or `local`), which also gives
@@ -194,8 +281,14 @@ export class ClientCore<O extends ApiShape = ApiShape> {
   #tables = new Map<string, unknown>();
   #sql: Sql = Object.assign(
     async (strings: TemplateStringsArray, ...values: SqlValue[]) =>
-      (await this.#backend.queryLocal(SQL_OP, sqlArgs(strings, values))) as never[],
-    { live: (strings: TemplateStringsArray, ...values: SqlValue[]) => this.#live<never>(SQL_OP, sqlArgs(strings, values), true) },
+      (await this.#backend.queryLocal(
+        SQL_OP,
+        sqlArgs(strings, values),
+      )) as never[],
+    {
+      live: (strings: TemplateStringsArray, ...values: SqlValue[]) =>
+        this.#live<never>(SQL_OP, sqlArgs(strings, values), true),
+    },
   );
   /** Every client event, for logging. Errors are also `console.warn`ed. */
   onEvent: (e: ClientEvent) => void = () => {};
@@ -204,9 +297,15 @@ export class ClientCore<O extends ApiShape = ApiShape> {
   constructor(client: ClientLike, transport: Transport);
   /** Any other backend (`connect` builds one for a Worker). It gets the client's event sink. */
   constructor(backend: (emit: (e: BackendEvent) => void) => Backend);
-  constructor(a: ClientLike | ((emit: (e: BackendEvent) => void) => Backend), transport?: Transport) {
+  constructor(
+    a: ClientLike | ((emit: (e: BackendEvent) => void) => Backend),
+    transport?: Transport,
+  ) {
     const emit = (e: BackendEvent) => this.#deliver(e);
-    this.#backend = typeof a === "function" ? a(emit) : new Host(a, transport!).connect(emit, { owner: true });
+    this.#backend =
+      typeof a === "function"
+        ? a(emit)
+        : new Host(a, transport!).connect(emit, { owner: true });
     // `db.media`: a table, unless it's one of the methods here.
     return new Proxy(this, {
       get: (target, prop) => {
@@ -240,7 +339,9 @@ export class ClientCore<O extends ApiShape = ApiShape> {
     args: O["calls"][K]["args"],
     { local = false }: { local?: boolean } = {},
   ): Promise<O["calls"][K]["output"]> {
-    const out = local ? this.#backend.queryLocal(op, args) : this.#backend.call(op, args);
+    const out = local
+      ? this.#backend.queryLocal(op, args)
+      : this.#backend.call(op, args);
     return (await out) as O["calls"][K]["output"];
   }
 
@@ -264,7 +365,9 @@ export class ClientCore<O extends ApiShape = ApiShape> {
 
   /** Whether everything written here has reached the server. */
   status(): Promise<Status> {
-    return Promise.resolve(this.#backend.queryLocal("sync.status", {})) as Promise<Status>;
+    return Promise.resolve(
+      this.#backend.queryLocal("sync.status", {}),
+    ) as Promise<Status>;
   }
 
   /** Shut the client down (and its worker, if it owns one). */
@@ -273,15 +376,21 @@ export class ClientCore<O extends ApiShape = ApiShape> {
   }
 
   #table(name: string) {
-    const write = async (w: unknown) => (await this.#backend.call(writeOp(name), w)) as Written<unknown>;
+    const write = async (w: unknown) =>
+      (await this.#backend.call(writeOp(name), w)) as Written<unknown>;
     return {
-      query: async (q: unknown = {}) => await this.#backend.queryLocal(queryOp(name), q),
+      query: async (q: unknown = {}) =>
+        await this.#backend.queryLocal(queryOp(name), q),
       live: (q: unknown = {}) => this.#live(queryOp(name), q, true),
       get: (key: unknown) => this.#live(getOp(name), key, true),
-      insert: async (rows: unknown) => (await write({ insert: list(rows) })).rows,
-      upsert: async (rows: unknown) => (await write({ upsert: list(rows) })).rows,
-      update: async (where: unknown, set: unknown) => (await write({ update: { where, set } })).rows,
-      delete: async (where: unknown) => (await write({ delete: { where } })).removed.length,
+      insert: async (rows: unknown) =>
+        (await write({ insert: list(rows) })).rows,
+      upsert: async (rows: unknown) =>
+        (await write({ upsert: list(rows) })).rows,
+      update: async (where: unknown, set: unknown) =>
+        (await write({ update: { where, set } })).rows,
+      delete: async (where: unknown) =>
+        (await write({ delete: { where } })).removed.length,
     };
   }
 
@@ -311,7 +420,8 @@ export class ClientCore<O extends ApiShape = ApiShape> {
   #deliver(e: BackendEvent) {
     if (e.type === "reset") {
       // A new backend (another tab took over): it knows none of our subscriptions.
-      for (const [sub, s] of this.#opened) this.#fire(this.#backend.subscribe(sub, s.op, s.args, s.local));
+      for (const [sub, s] of this.#opened)
+        this.#fire(this.#backend.subscribe(sub, s.op, s.args, s.local));
       return;
     }
     if (e.type === "rows" || e.type === "changed") {
@@ -320,8 +430,10 @@ export class ClientCore<O extends ApiShape = ApiShape> {
       this.#listeners.get(e.sub)?.forEach((cb) => cb());
       if (e.type === "rows") return;
     }
-    const ev: ClientEvent = e.type === "changed" ? { type: "changed", sub: e.sub } : e;
-    if (ev.type === "error") console.warn(`tandem: query ${ev.sub}: ${ev.message}`);
+    const ev: ClientEvent =
+      e.type === "changed" ? { type: "changed", sub: e.sub } : e;
+    if (ev.type === "error")
+      console.warn(`tandem: query ${ev.sub}: ${ev.message}`);
     if (ev.type === "failed") console.warn(`tandem: ${ev.op}: ${ev.message}`);
     this.onEvent(ev);
   }
@@ -334,7 +446,10 @@ export class ClientCore<O extends ApiShape = ApiShape> {
 }
 
 /** A client whose wasm `JsClient` runs in this thread (tests, Deno, no worker). */
-export function local<O extends ApiShape>(client: ClientLike, transport: Transport): Client<O> {
+export function local<O extends ApiShape>(
+  client: ClientLike,
+  transport: Transport,
+): Client<O> {
   return new ClientCore<O>(client, transport) as Client<O>;
 }
 
@@ -350,8 +465,12 @@ export async function open<O extends ApiShape, P = unknown>(opts: {
   worker: () => Worker;
   params: P;
 }): Promise<Client<O>> {
-  const shared = typeof BroadcastChannel !== "undefined" && !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks;
-  return shared ? connectShared<O, P>(opts) : connect<O, P>(opts.worker(), opts.params);
+  const shared =
+    typeof BroadcastChannel !== "undefined" &&
+    !!(globalThis.navigator as { locks?: unknown } | undefined)?.locks;
+  return shared
+    ? connectShared<O, P>(opts)
+    : connect<O, P>(opts.worker(), opts.params);
 }
 
 /** What `serve` exposes in the worker: a Backend, plus `open`. */
@@ -366,7 +485,10 @@ export type HostApi = Backend & {
  * Pass a Worker to have `dispose` terminate it, or any `Port` (a MessagePort
  * to a worker another tab owns, say) to leave it running.
  */
-export async function connect<O extends ApiShape, P = unknown>(worker: Worker | Port, params: P): Promise<Client<O>> {
+export async function connect<O extends ApiShape, P = unknown>(
+  worker: Worker | Port,
+  params: P,
+): Promise<Client<O>> {
   let emit!: (e: BackendEvent) => void;
   const remote = rpc<HostApi>(worker, (e) => emit(e as BackendEvent));
   const store = new ClientCore<O>((sink) => {
@@ -390,8 +512,12 @@ export async function connect<O extends ApiShape, P = unknown>(worker: Worker | 
       disconnect(remote);
       emit({ type: "failed", op: "worker", message });
     };
-    worker.addEventListener("error", (e) => fail(e.message || "worker crashed"));
-    worker.addEventListener("messageerror", () => fail("worker sent a message that couldn't be read"));
+    worker.addEventListener("error", (e) =>
+      fail(e.message || "worker crashed"),
+    );
+    worker.addEventListener("messageerror", () =>
+      fail("worker sent a message that couldn't be read"),
+    );
   }
   try {
     await remote.open(params);
@@ -402,7 +528,8 @@ export async function connect<O extends ApiShape, P = unknown>(worker: Worker | 
   return store as Client<O>;
 }
 
-const isWorker = (w: Worker | Port): w is Worker => typeof Worker !== "undefined" && w instanceof Worker;
+const isWorker = (w: Worker | Port): w is Worker =>
+  typeof Worker !== "undefined" && w instanceof Worker;
 
 /**
  * A client that runs in a Worker shared by every tab of the app, so
@@ -459,7 +586,8 @@ export async function connectShared<O extends ApiShape, P = unknown>(opts: {
   const store = new ClientCore<O>((sink) => {
     emit = sink;
     return {
-      subscribe: (sub, op, args, local) => remote.subscribe(sub, op, args, local),
+      subscribe: (sub, op, args, local) =>
+        remote.subscribe(sub, op, args, local),
       unsubscribe: (sub) => remote.unsubscribe(sub),
       call: (op, args) => remote.call(op, args),
       queryLocal: (op, args) => remote.queryLocal(op, args),
@@ -481,21 +609,36 @@ export async function connectShared<O extends ApiShape, P = unknown>(opts: {
  * A worker that crashes is replaced. Gives up (and the lock) after 10 failed
  * opens in a row, so another tab can try.
  */
-async function lead(make: () => Worker, params: unknown, channel: string): Promise<void> {
+async function lead(
+  make: () => Worker,
+  params: unknown,
+  channel: string,
+): Promise<void> {
   for (let failures = 0; failures < 10; ) {
     const worker = make();
     const remote = rpc<HostApi>(worker);
     const crashed = new Promise<string>((resolve) =>
-      worker.addEventListener("error", (e) => resolve(e.message || "worker failed")),
+      worker.addEventListener("error", (e) =>
+        resolve(e.message || "worker failed"),
+      ),
     );
     try {
-      await Promise.race([remote.open(params, channel), crashed.then((m) => Promise.reject(new Error(m)))]);
+      await Promise.race([
+        remote.open(params, channel),
+        crashed.then((m) => Promise.reject(new Error(m))),
+      ]);
       failures = 0;
-      console.warn(`tandem: worker crashed (${await crashed}); starting another`);
+      console.warn(
+        `tandem: worker crashed (${await crashed}); starting another`,
+      );
     } catch (err) {
       failures++;
-      console.warn(`tandem: worker didn't open (${err instanceof Error ? err.message : err}); retrying`);
-      await new Promise((r) => setTimeout(r, Math.min(100 * 2 ** failures, 2000)));
+      console.warn(
+        `tandem: worker didn't open (${err instanceof Error ? err.message : err}); retrying`,
+      );
+      await new Promise((r) =>
+        setTimeout(r, Math.min(100 * 2 ** failures, 2000)),
+      );
     }
     disconnect(remote);
     worker.terminate();

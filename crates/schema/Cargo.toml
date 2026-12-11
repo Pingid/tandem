@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-rusqlite = { version = "0.39.0" }
+rusqlite = { version = "0.44.0" }
 
 ts-rs = { version = "12", features = [
     "serde-json-impl",

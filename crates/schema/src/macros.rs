@@ -212,10 +212,8 @@ macro_rules! int_enum {
         }
 
         impl $crate::rusqlite::types::ToSql for $name {
-            fn to_sql(&self) -> $crate::rusqlite::Result<$crate::rusqlite::types::ToSqlOutput<'_>> {
-                ::std::result::Result::Ok($crate::rusqlite::types::ToSqlOutput::Owned(
-                    $crate::rusqlite::types::Value::Integer(self.to_i64()),
-                ))
+            fn to_sql(&self, a: $crate::rusqlite::types::Assign) -> $crate::rusqlite::Result<()> {
+                a.assign_int(self.to_i64())
             }
         }
 

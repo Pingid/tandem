@@ -15,12 +15,15 @@ const EMPTY: readonly never[] = Object.freeze([]);
  * Opens in an effect, not during render, so StrictMode's double mount and
  * abandoned renders can't leak queries. The cost: the first render is empty.
  */
-export function useLive<R>(open: () => Live<R>, deps: readonly unknown[] = []): readonly R[] {
+export function useLive<R>(
+  open: () => Live<R>,
+  deps: readonly unknown[] = [],
+): readonly R[] {
   const [rows, setRows] = useState<readonly R[]>(EMPTY);
   useEffect(() => {
     const live = open();
     setRows(live.rows);
-    const stop = live.listen(() => setRows(live.rows));
+    const stop = live.sub(() => setRows(live.rows));
     return () => {
       stop();
       live.close();

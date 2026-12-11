@@ -80,7 +80,7 @@ const PLAYED: &str = "SELECT m.title, count(p.id) AS n FROM media m
 
 #[test]
 fn runs_once_with_params() {
-    let c = client();
+    let mut c = client();
     let rows = c
         .query_local_raw(
             SQL_OP,

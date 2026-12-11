@@ -1,4 +1,4 @@
-use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::types::{Assign, FromSql, FromSqlError, FromSqlResult, ToSql, ValueRef};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::{ColumnType, Logical, MaybeTs, Ty, rusqlite};
@@ -66,10 +66,10 @@ impl<T: DeserializeOwned> FromSql for Json<T> {
 }
 
 impl<T: Serialize> ToSql for Json<T> {
-    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
         let s = serde_json::to_string(&self.0)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
-        Ok(ToSqlOutput::from(s))
+        a.assign_transient_text(s)
     }
 }
 

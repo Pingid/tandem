@@ -2,7 +2,7 @@ use std::{error::Error, fmt::Display, str::FromStr};
 
 use rusqlite::{
     ToSql,
-    types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
+    types::{Assign, FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
 
 use crate::{ColumnType, Logical, MaybeTs, Ty};
@@ -29,8 +29,8 @@ where
 }
 
 impl<T: Display> ToSql for AsStr<T> {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        Ok(ToSqlOutput::from(self.0.to_string()))
+    fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+        a.assign_transient_text(self.0.to_string())
     }
 }
 

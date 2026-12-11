@@ -82,7 +82,7 @@ impl<T> MaybeTs for T {}
 /// (For a plain enum stored as an integer, `int_enum!` writes all of it.)
 ///
 /// ```
-/// use tandem_schema::rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+/// use tandem_schema::rusqlite::types::{Assign, FromSql, FromSqlResult, ToSql, ValueRef};
 /// use tandem_schema::{Col, ColumnType, Table, Ty};
 ///
 /// /// Seconds since the epoch.
@@ -95,8 +95,8 @@ impl<T> MaybeTs for T {}
 ///     }
 /// }
 /// impl ToSql for Secs {
-///     fn to_sql(&self) -> tandem_schema::rusqlite::Result<ToSqlOutput<'_>> {
-///         self.0.to_sql()
+///     fn to_sql(&self, a: Assign<'_>) -> tandem_schema::rusqlite::Result<()> {
+///         self.0.to_sql(a)
 ///     }
 /// }
 /// impl ColumnType for Secs {

@@ -13,7 +13,7 @@ import type { Live } from "./client.ts";
 export function useLive<R>(open: () => Live<R>): Accessor<readonly R[]> {
   const live = open();
   const [rows, setRows] = createSignal(live.rows);
-  const stop = live.listen(() => setRows(() => live.rows));
+  const stop = live.sub(() => setRows(() => live.rows));
   onCleanup(() => {
     stop();
     live.close();

@@ -215,7 +215,7 @@ impl Client {
                 (Plan::all(table, filter).into(), fetch, false)
             }
             Kind::Local { compile, watch } => (
-                compile(&self.cx, &self.db, args.clone())?,
+                compile(&self.cx, &mut self.db, args.clone())?,
                 false,
                 watch.is_some(),
             ),
@@ -278,10 +278,16 @@ impl Client {
     }
 
     /// Run a registered query (or view) against the local cache.
-    pub fn query_local_raw(&self, op: &str, args: serde_json::Value) -> Result<serde_json::Value> {
-        match self.ops.entry(op)?.1.kind {
-            Kind::Query | Kind::View(_) | Kind::Local { .. } => {
-                self.ops.run(&self.cx, &self.db, op, args)
+    pub fn query_local_raw(
+        &mut self,
+        op: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        match &self.ops.entry(op)?.1.kind {
+            Kind::Query | Kind::View(_) => self.ops.run(&self.cx, &self.db, op, args),
+            Kind::Local { compile, .. } => {
+                let read = compile(&self.cx, &mut self.db, args)?;
+                Ok(serde_json::to_value(read.run(&self.db)?)?)
             }
             _ => anyhow::bail!("{op:?} only runs on the server"),
         }

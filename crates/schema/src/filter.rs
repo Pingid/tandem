@@ -1,4 +1,5 @@
-use rusqlite::types::{ToSql, ToSqlOutput, Value, ValueRef};
+use rusqlite::Connection;
+use rusqlite::types::{ToSql, Value};
 
 /// A trusted SQL predicate, written by the app (never sent over the wire).
 ///
@@ -84,15 +85,13 @@ impl std::ops::Not for Filter {
 /// Panics if `v` can't be converted, which for the column types here means a
 /// `Json<T>` whose `T` fails to serialize: a bug in `T`, not bad input.
 pub(crate) fn value<T: ToSql + ?Sized>(v: &T) -> Value {
-    match v.to_sql().expect("column value converts to SQL") {
-        ToSqlOutput::Borrowed(r) => match r {
-            ValueRef::Null => Value::Null,
-            ValueRef::Integer(i) => Value::Integer(i),
-            ValueRef::Real(f) => Value::Real(f),
-            ValueRef::Text(t) => Value::Text(String::from_utf8_lossy(t).into_owned()),
-            ValueRef::Blob(b) => Value::Blob(b.to_vec()),
-        },
-        ToSqlOutput::Owned(v) => v,
-        other => panic!("unsupported SQL value: {other:?}"),
+    // rusqlite 0.44's `ToSql` writes straight into a statement binding, so
+    // the only way to get an owned `Value` is to bind it and read it back.
+    thread_local! {
+        static CONN: Connection = Connection::open_in_memory().expect("in-memory sqlite");
     }
+    CONN.with(|c| {
+        c.query_row("SELECT ?1", [v], |r| r.get::<_, Value>(0))
+            .expect("column value converts to SQL")
+    })
 }

@@ -4,9 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-tandem-schema = { path = "../schema", default-features = false, features = ["json", "ts"] }
+tandem-schema = { path = "../schema", default-features = false, features = [
+    "json",
+    "ts",
+] }
 
-rusqlite = { version = "0.39.0", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "hooks"] }
 anyhow = "1.0.105"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

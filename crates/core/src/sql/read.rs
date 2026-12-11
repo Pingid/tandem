@@ -72,7 +72,7 @@ impl SqlRead {
     /// single read-only statement: no writes, pragmas, `ATTACH`, or
     /// transaction control. Parameters (`?`, `?1`) bind `params` in order:
     /// JSON `true`/`false` as 1/0, arrays and objects as JSON text.
-    pub fn new(db: &Connection, sql: impl Into<String>, params: Vec<Json>) -> Result<Self> {
+    pub fn new(db: &mut Connection, sql: impl Into<String>, params: Vec<Json>) -> Result<Self> {
         let sql = sql.into();
         let tables = Arc::new(Mutex::new(BTreeSet::new()));
         let denied = Arc::new(Mutex::new(None::<String>));
@@ -114,7 +114,7 @@ impl SqlRead {
     /// JSON columns as text, blobs as arrays of bytes.
     pub fn run(&self, db: &Connection) -> Result<Vec<RawRow>> {
         let mut stmt = db.prepare_cached(&self.sql)?;
-        let names: Vec<String> = stmt.column_names().into_iter().map(String::from).collect();
+        let names: Vec<String> = stmt.column_names().map(String::from).collect();
         let rows = stmt.query_map(params_from_iter(self.params.iter().map(bind)), |r| {
             let mut row = RawRow::new();
             for (i, name) in names.iter().enumerate() {
@@ -169,9 +169,9 @@ mod tests {
 
     #[test]
     fn reads_and_knows_its_tables() {
-        let db = db();
+        let mut db = db();
         let r = SqlRead::new(
-            &db,
+            &mut db,
             "SELECT m.title, count(p.id) AS n FROM media m
              LEFT JOIN plays p ON p.media_id = m.id
              WHERE m.kind = ?1 GROUP BY m.id",
@@ -188,7 +188,7 @@ mod tests {
 
         // Through a view, a CTE, and a table-valued function.
         let r = SqlRead::new(
-            &db,
+            &mut db,
             "WITH t AS (SELECT * FROM titles) SELECT t.title, j.value FROM t, json_each(?) j",
             vec![json!([1, 2])],
         )
@@ -199,7 +199,7 @@ mod tests {
 
     #[test]
     fn refuses_anything_but_a_read() {
-        let db = db();
+        let mut db = db();
         for sql in [
             "DELETE FROM media",
             "UPDATE media SET title = 'x'",
@@ -210,7 +210,7 @@ mod tests {
             "BEGIN",
             "SELECT 1; DELETE FROM media",
         ] {
-            assert!(SqlRead::new(&db, sql, vec![]).is_err(), "{sql}");
+            assert!(SqlRead::new(&mut db, sql, vec![]).is_err(), "{sql}");
         }
         let n: i64 = db
             .query_row("SELECT count(*) FROM media", [], |r| r.get(0))

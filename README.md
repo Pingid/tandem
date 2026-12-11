@@ -93,7 +93,10 @@ pub async fn open(user: String) -> Result<JsClient, JsError> {
 // worker.ts
 serve(async ({ user }: { user: string }) => {
   await init();
-  return { client: await open(user), transport: webSocketTransport(`/ws?user=${user}`) };
+  return {
+    client: await open(user),
+    transport: webSocketTransport(`/ws?user=${user}`),
+  };
 });
 ```
 
@@ -102,16 +105,17 @@ serve(async ({ user }: { user: string }) => {
 ```ts
 const db = await open<Api>({
   name: `media-${user}`, // one database per name
-  worker: () => new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }),
+  worker: () =>
+    new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }),
   params: { user },
 });
 
 const movies = db.media.live({ where: { kind: 0 }, orderBy: { title: "asc" } });
-movies.listen(() => render(movies.rows)); // synchronous rows, stable until a change
+movies.sub(() => render(movies.rows)); // synchronous rows, stable until a change
 
 await db.media.insert({ id, kind: 0, title: "Alien" }); // user_id filled in
-await db.media.update({ id }, { title: "Alien³" });     // shows at once, syncs in the background
-await db.status();                                      // { unsynced: 0, synced: true }
+await db.media.update({ id }, { title: "Alien³" }); // shows at once, syncs in the background
+await db.status(); // { unsynced: 0, synced: true }
 movies.close();
 ```
 
@@ -165,8 +169,11 @@ keeping its own unsynced changes.
 
 ```ts
 const rows = await db.media.query({
-  select: ["title", "kind"],                // → { title: string; kind: number }[]
-  where: { kind: { in: [0, 1] }, OR: [{ title: { like: "%alien%" } }, { kind: 2 }] },
+  select: ["title", "kind"], // → { title: string; kind: number }[]
+  where: {
+    kind: { in: [0, 1] },
+    OR: [{ title: { like: "%alien%" } }, { kind: 2 }],
+  },
   orderBy: [{ kind: "desc" }, { title: "asc" }],
   limit: 25,
 });
@@ -183,8 +190,8 @@ Column types map to TS: `Bool` → `boolean`, `Nullable<Text>` → `string | nul
 
 ```ts
 await db.media.insert({ id, kind: 0, title: "Alien" }); // fails if the key exists
-await db.media.upsert({ id, title: "Aliens" });          // new row whole, or key + changes
-await db.media.update({ kind: 0 }, { title: "?" });      // where, set (not key or scope)
+await db.media.upsert({ id, title: "Aliens" }); // new row whole, or key + changes
+await db.media.update({ kind: 0 }, { title: "?" }); // where, set (not key or scope)
 await db.media.delete({ id });
 ```
 
@@ -206,9 +213,9 @@ Api::new().add(on_demand::<Doc>(&engine)).add(writes::<Doc>(&engine))
 ```
 
 ```ts
-const doc = db.docs.get({ id });         // cached row at once, the server's after a sync
+const doc = db.docs.get({ id }); // cached row at once, the server's after a sync
 await db.docs.update({ id }, { title }); // local first, like any synced table
-doc.close();                             // evicted a minute later, unless unsynced
+doc.close(); // evicted a minute later, unless unsynced
 ```
 
 Rows the user may not read come back empty. To push on-demand changes, remember
@@ -240,12 +247,12 @@ impl Mutation for AddMedia { // server-only, in a transaction
 Api::new().add(mutation::<AddMedia>())
 ```
 
-| Kind | Runs | Registered with |
-|---|---|---|
-| `Query` | server, or the client's cache (`{ local: true }`) | `query::<Q>()` |
-| `Mutation` | server, in a transaction; clients refresh after | `mutation::<M>()` |
-| `View` | a table + filter; rows cached on the client, kept current (`db.view`) — for tables you don't sync | `view::<C>()` |
-| `HookedOp` | server handler plus client `prepare` / `apply` hooks | `HookedOp::new(..)` |
+| Kind       | Runs                                                                                              | Registered with     |
+| ---------- | ------------------------------------------------------------------------------------------------- | ------------------- |
+| `Query`    | server, or the client's cache (`{ local: true }`)                                                 | `query::<Q>()`      |
+| `Mutation` | server, in a transaction; clients refresh after                                                   | `mutation::<M>()`   |
+| `View`     | a table + filter; rows cached on the client, kept current (`db.view`) — for tables you don't sync | `view::<C>()`       |
+| `HookedOp` | server handler plus client `prepare` / `apply` hooks                                              | `HookedOp::new(..)` |
 
 ## Without JS
 
@@ -282,13 +289,13 @@ it alone.
 
 ## Crates
 
-| Crate | |
-|---|---|
-| `tandem-db` (`tandem`) | re-exports the crates below |
-| `tandem-core` | ops, `Api`, `Client`, `Ctx`, `Part`, and the hooks parts build on |
-| `tandem-schema` | table definitions |
-| `tandem-sync` | `SyncEngine` (feature `sync`, on by default) |
-| `tandem-wasm` | the JS-facing client (feature `wasm`) |
+| Crate                  |                                                                   |
+| ---------------------- | ----------------------------------------------------------------- |
+| `tandem-db` (`tandem`) | re-exports the crates below                                       |
+| `tandem-core`          | ops, `Api`, `Client`, `Ctx`, `Part`, and the hooks parts build on |
+| `tandem-schema`        | table definitions                                                 |
+| `tandem-sync`          | `SyncEngine` (feature `sync`, on by default)                      |
+| `tandem-wasm`          | the JS-facing client (feature `wasm`)                             |
 
 ## Run the example
 

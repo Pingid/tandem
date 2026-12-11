@@ -638,22 +638,22 @@ fn syncs_wait_for_other_writers() {
 #[test]
 fn status_counts_unsynced_changes() {
     let mut w = World::new(&["ann"]);
-    let status = |w: &World| {
+    let status = |w: &mut World| {
         w.clients[0]
             .1
             .query_local_raw("sync.status", json!({}))
             .unwrap()
     };
-    assert_eq!(status(&w), json!({ "unsynced": 0, "synced": false }));
+    assert_eq!(status(&mut w), json!({ "unsynced": 0, "synced": false }));
     w.write(0, json!({ "insert": [{ "id": "n1", "body": "x" }] }));
     w.offline(0);
     assert_eq!(
-        status(&w)["unsynced"],
+        status(&mut w)["unsynced"],
         3,
         "the row, body and done (key and scope aren't cells)"
     );
     w.sync(0);
-    assert_eq!(status(&w), json!({ "unsynced": 0, "synced": true }));
+    assert_eq!(status(&mut w), json!({ "unsynced": 0, "synced": true }));
 }
 
 /// A row type for a view over `notes`.

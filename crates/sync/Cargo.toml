@@ -6,9 +6,12 @@ description = "Local-first table sync for tandem: a bundle on the ops core"
 
 [dependencies]
 tandem-core = { path = "../core" }
-tandem-schema = { path = "../schema", default-features = false, features = ["json", "ts"] }
+tandem-schema = { path = "../schema", default-features = false, features = [
+    "json",
+    "ts",
+] }
 
-rusqlite = { version = "0.39.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 anyhow = "1.0.105"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

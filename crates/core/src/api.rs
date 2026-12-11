@@ -96,9 +96,10 @@ enum Runs {
 /// Args -> the view's table and filter, for the client's cache.
 pub(crate) type Locate = fn(&Ctx, Json) -> Result<(Table, Filter)>;
 
-/// Args -> the plan a local read runs, for running and watching it.
 /// A local read's args to what it runs, against the cache it runs on.
-pub(crate) type Compile = Arc<dyn Fn(&Ctx, &Connection, Json) -> Result<Read> + Send + Sync>;
+/// Mutable because compiling may install hooks on the connection for a
+/// moment (an SQL read's authorizer); only the client calls it.
+pub(crate) type Compile = Arc<dyn Fn(&Ctx, &mut Connection, Json) -> Result<Read> + Send + Sync>;
 
 /// Client side: fill in args from the local db before sending (a cursor, say).
 pub(crate) type Prepare = Box<dyn Fn(&Ctx, &Connection, Json) -> Result<Json> + Send + Sync>;
@@ -248,9 +249,11 @@ impl Api {
     }
 
     fn local(self, name: impl Into<String>, compile: Compile, watch: Option<Watch>) -> Self {
-        let run = compile.clone();
-        self.insert_op(name, Kind::Local { compile, watch }, move |cx, db, args| {
-            Ok(serde_json::to_value(run(cx, db, args)?.run(db)?)?)
+        // `dispatch` refuses it, and the client runs it from `compile`.
+        let name = name.into();
+        let refuse = format!("{name:?} runs only against the client's cache");
+        self.insert_op(name, Kind::Local { compile, watch }, move |_, _, _| {
+            anyhow::bail!("{refuse}")
         })
     }
 
