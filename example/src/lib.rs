@@ -79,6 +79,11 @@ table! {
     }
 }
 
+pub enum Kind {
+    Movie,
+    Series,
+}
+
 impl SyncTable for Media {
     /// Each row belongs to one user, by `user_id`.
     const SCOPE: &'static str = Media::USER_ID.name;

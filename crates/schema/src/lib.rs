@@ -1,24 +1,25 @@
 mod col;
+pub use col::{Col, Order, Set};
+
 mod filter;
+pub use filter::Filter;
+
 #[cfg(feature = "json")]
 mod migrate;
-mod query;
-mod sql;
-mod table;
-mod types;
-
-pub use col::{Col, Order, Set};
-pub use filter::Filter;
 #[cfg(feature = "json")]
 pub use migrate::{Change, Migrate, MigrateError, Migration};
-pub use query::{As, Columns, ConnExt, FromRow, Select};
-pub use sql::{Sql, quote_ident};
-pub use table::*;
-pub use types::*;
 
-mod feat;
-#[cfg(feature = "json")]
-pub use feat::*;
+mod query;
+pub use query::{As, Columns, ConnExt, FromRow, Select};
+
+mod sql;
+pub use sql::{Sql, quote_ident};
+
+mod table;
+pub use table::*;
+
+mod types;
+pub use types::*;
 
 #[cfg(feature = "macros")]
 mod macros;
@@ -28,6 +29,9 @@ mod macros;
 #[doc(hidden)]
 pub mod __private {
     pub use pastey::paste;
+    pub use serde;
+    #[cfg(feature = "ts")]
+    pub use ts_rs;
 }
 
 pub use rusqlite;

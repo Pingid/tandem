@@ -1,5 +1,13 @@
 use rusqlite::types::{FromSql, ToSql};
 
+#[cfg(feature = "json")]
+mod json;
+#[cfg(feature = "json")]
+pub use json::Json;
+
+mod as_str;
+pub use as_str::*;
+
 /// A column's SQLite storage class, as written in `CREATE TABLE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -71,6 +79,7 @@ impl<T> MaybeTs for T {}
 ///
 /// Your own types can be columns too: implement rusqlite's `FromSql` and
 /// `ToSql`, then this. `Option<YourType>` then works as a nullable column.
+/// (For a plain enum stored as an integer, `int_enum!` writes all of it.)
 ///
 /// ```
 /// use tandem_schema::rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
