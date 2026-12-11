@@ -542,6 +542,7 @@ pub fn on_demand<T: OnDemandTable>(engine: &SyncEngine) -> impl Part + use<T> {
         );
         let api = api
             .on_install(|db| clock::install(db, &T::table_def(), None))
+            .on_install_client(clock::install_interest)
             .local_read(
                 get_op(&table.name),
                 |_, args| {

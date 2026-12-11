@@ -85,6 +85,14 @@ type Handler = Box<dyn Fn(&Ctx, &Connection, Json) -> Result<Json> + Send + Sync
 
 type Install = Box<dyn Fn(&Connection) -> Result<()> + Send + Sync>;
 
+/// Which installs run a setup hook.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Runs {
+    Both,
+    Server,
+    Client,
+}
+
 /// Args -> the view's table and filter, for the client's cache.
 pub(crate) type Locate = fn(&Ctx, Json) -> Result<(Table, Filter)>;
 
@@ -130,7 +138,8 @@ pub struct Api {
     ops: HashMap<String, Entry>,
     /// The app's tables, in registration order: what `install` migrates.
     tables: Vec<(Table, Side)>,
-    installs: Vec<Install>,
+    /// In registration order, whichever side each is for.
+    installs: Vec<(Runs, Install)>,
     /// Tables a part keeps current itself (sync): the client never
     /// overwrites them from a view fetch, which could clobber local
     /// writes, and views over them read the cache without fetching.
@@ -268,17 +277,65 @@ impl Api {
         self.ops.contains_key(op)
     }
 
-    /// Server-side db setup (tables, triggers), run by [`Api::install`].
-    pub fn on_install(
-        mut self,
+    /// Database setup for both sides (sync's clocks and triggers), run by
+    /// [`Api::install`] and [`Api::install_client`] after the tables are
+    /// migrated, in the same transaction. Every install runs it, so make it
+    /// idempotent: `CREATE .. IF NOT EXISTS`.
+    ///
+    /// Hooks run in the order they were added, whichever side they're for,
+    /// so a side's hook can build on a shared one added before it.
+    pub fn on_install(self, f: impl Fn(&Connection) -> Result<()> + Send + Sync + 'static) -> Self {
+        self.hook(Runs::Both, f)
+    }
+
+    /// [`Api::on_install`], on the server only: for what hangs off a
+    /// [`server_table`] (which a client's cache doesn't have), or setup only
+    /// the server needs (indexes for its queries, its own triggers).
+    ///
+    /// ```
+    /// # use tandem_core::Api;
+    /// # use rusqlite::Connection;
+    /// let api = Api::new().on_install_server(|db| {
+    ///     db.execute_batch("CREATE TABLE IF NOT EXISTS audit (at INTEGER NOT NULL, what TEXT NOT NULL)")?;
+    ///     Ok(())
+    /// });
+    /// let (server, client) = (Connection::open_in_memory()?, Connection::open_in_memory()?);
+    /// api.install(&server)?;
+    /// api.install_client(&client)?;
+    /// let has = |db: &Connection| -> rusqlite::Result<bool> {
+    ///     db.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'audit')", [], |r| r.get(0))
+    /// };
+    /// assert!(has(&server)? && !has(&client)?);
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn on_install_server(
+        self,
         f: impl Fn(&Connection) -> Result<()> + Send + Sync + 'static,
     ) -> Self {
-        self.installs.push(Box::new(f));
+        self.hook(Runs::Server, f)
+    }
+
+    /// [`Api::on_install`], in each client's cache only: for state only a
+    /// client keeps (which on-demand rows it wants, drafts, UI state).
+    pub fn on_install_client(
+        self,
+        f: impl Fn(&Connection) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.hook(Runs::Client, f)
+    }
+
+    fn hook(
+        mut self,
+        runs: Runs,
+        f: impl Fn(&Connection) -> Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.installs.push((runs, Box::new(f)));
         self
     }
 
     /// Set up the server's database: create or migrate every registered
-    /// table, then run every part's setup (sync's clocks and triggers), all
+    /// table, then run every part's setup for the server ([`Api::on_install`]
+    /// and [`Api::on_install_server`] hooks: sync's clocks and triggers), all
     /// in one transaction. Other connections never see half of it, such as
     /// a rebuilt table whose sync triggers aren't back yet, missing their
     /// writes. Not inside a transaction (see [`Migrate::migrate`]).
@@ -286,7 +343,8 @@ impl Api {
         self.install_on(db, true)
     }
 
-    /// [`Api::install`] for a client's cache: only [`Side::Both`] tables.
+    /// [`Api::install`] for a client's cache: only [`Side::Both`] tables, and
+    /// the [`Api::on_install`] and [`Api::on_install_client`] hooks.
     /// [`Client::new`](crate::Client::new) runs it.
     pub fn install_client(&self, db: &Connection) -> Result<Migration> {
         self.install_on(db, false)
@@ -299,7 +357,13 @@ impl Api {
                 m.with_table(t.clone());
             }
         }
-        Ok(m.migrate_with(db, |tx| self.installs.iter().try_for_each(|f| f(tx)))?)
+        let side = if server { Runs::Server } else { Runs::Client };
+        Ok(m.migrate_with(db, |tx| {
+            self.installs
+                .iter()
+                .filter(|(runs, _)| *runs == Runs::Both || *runs == side)
+                .try_for_each(|(_, f)| f(tx))
+        })?)
     }
 
     /// Every op's types plus an `Ops` map, as one TS module.

@@ -70,7 +70,8 @@ const NOT_APPLYING: &str = "NOT EXISTS (SELECT 1 FROM _sync_meta WHERE k = 'appl
 
 /// What on-demand tables' rows a client wants: every key a live `get` holds
 /// (`refs`), whether it has been fetched whole yet, and when the last handle
-/// let go (it's evicted a while after). Client side only.
+/// let go (it's evicted a while after). Client side only: created by
+/// [`install_interest`], an `on_install_client` hook.
 const INTEREST: &str = "
 CREATE TABLE IF NOT EXISTS _sync_interest (
   tbl      TEXT    NOT NULL,
@@ -83,8 +84,8 @@ CREATE TABLE IF NOT EXISTS _sync_interest (
 ";
 
 /// The tables and triggers for one synced table, and stamps for rows that
-/// predate them. Idempotent. `scope`: the scope column; `None` for an
-/// on-demand table, whose rows all sit in the scope `''`.
+/// predate them, on either side. Idempotent. `scope`: the scope column;
+/// `None` for an on-demand table, whose rows all sit in the scope `''`.
 pub fn install(db: &Connection, t: &Table, scope: Option<&str>) -> Result<()> {
     drop_old_engine(db)?;
     db.execute_batch(SCHEMA)?;
@@ -94,12 +95,15 @@ pub fn install(db: &Connection, t: &Table, scope: Option<&str>) -> Result<()> {
             "sync: {:?} has no scope column {scope:?}",
             t.name
         );
-    } else {
-        db.execute_batch(INTEREST)?;
     }
     anyhow::ensure!(!t.pk.0.is_empty(), "sync: {:?} needs a primary key", t.name);
     db.execute_batch(&triggers(t, scope))?;
     backfill(db, t, scope)
+}
+
+/// A client's record of the on-demand rows it wants. Idempotent.
+pub fn install_interest(db: &Connection) -> Result<()> {
+    Ok(db.execute_batch(INTEREST)?)
 }
 
 /// The pull-only engine this replaced kept `_sync_clock(epoch, v)`,

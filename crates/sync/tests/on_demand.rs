@@ -339,3 +339,34 @@ fn the_server_refuses_gets() {
         .dispatch(&Ctx::new().with(Me("ann".into())), &w.server, msg);
     assert!(matches!(reply, ServerMsg::Error { .. }), "{reply:?}");
 }
+
+#[test]
+fn only_clients_keep_interest() {
+    let has_interest = |db: &Connection| -> bool {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = '_sync_interest')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let (server, client) = (
+        table(Connection::open_in_memory().unwrap()),
+        table(Connection::open_in_memory().unwrap()),
+    );
+    api().install(&server).unwrap();
+    api().install_client(&client).unwrap();
+    assert!(!has_interest(&server));
+    assert!(has_interest(&client));
+    // Both keep the clocks.
+    for db in [&server, &client] {
+        let clocks: bool = db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = '_sync_clock')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(clocks);
+    }
+}
