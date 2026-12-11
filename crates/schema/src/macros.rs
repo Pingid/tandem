@@ -31,6 +31,8 @@
 /// - `impl Doc { pub const OWNER: Col<Doc, String> = Col::new("owner"); .. }`;
 /// - `impl TableDef for Doc`: the columns in order, `.default(..)`s, and the key;
 /// - `impl FromRow for Doc`, reading each field by its column name.
+/// - `Doc::star()`: every column constant as a tuple, for
+///   `Doc::select(Doc::star())`.
 ///
 /// So a table can move between `table!` and hand-written code without its
 /// callers changing. Keep `#[serde(rename)]` off the fields: views read rows
@@ -68,6 +70,13 @@ macro_rules! table {
                     $vis const [<$field:upper>]: $crate::Col<$name, $ty> =
                         $crate::Col::new(stringify!($field));
                 )*
+            }
+
+            impl $name {
+                #[allow(dead_code)]
+                pub fn star() -> ( $( $crate::Col<$name, $ty> ),* ) {
+                    ( $( Self::[<$field:upper>] ),* )
+                }
             }
 
             impl $crate::TableDef for $name {
@@ -175,6 +184,13 @@ mod tests {
             .all(&db)
             .unwrap();
         assert_eq!(titles, ["Alien"]);
+
+        let rows: Vec<Media> = Media::select_as::<Media>()
+            .filter(Media::USER_ID.eq("ann"))
+            .all(&db)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "Alien");
 
         // `FromRow` reads by name, so `SELECT *` (or any column order) works.
         let row: Media = db.query_one_as("SELECT * FROM media", []).unwrap();

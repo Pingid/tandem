@@ -17,6 +17,7 @@ use crate::{Col, ColumnType, Filter, Order, Set, TableDef, quote_ident};
 pub trait Columns<R> {
     type Out;
 
+    /// Push the columns to select. Pushing none selects `*`.
     fn names(&self, out: &mut Vec<&'static str>);
     /// Read the next columns from `row`, starting at `*at`.
     fn read(&self, row: &Row<'_>, at: &mut usize) -> rusqlite::Result<Self::Out>;
@@ -58,12 +59,103 @@ tuple_columns!(A 0, B 1, C 2, D 3, E 4, F 5);
 tuple_columns!(A 0, B 1, C 2, D 3, E 4, F 5, G 6);
 tuple_columns!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 
+/// Every column (`SELECT *`), read into `T` by its [`FromRow`]: what
+/// [`TableDef::select_as`] reads. `T` reads by name, so it can be the table's
+/// own row struct or one with only the fields a caller needs.
+///
+/// Alone, not in a tuple: it selects no columns of its own.
+pub struct As<T>(PhantomData<fn() -> T>);
+
+impl<T> As<T> {
+    pub fn new() -> Self {
+        As(PhantomData)
+    }
+}
+
+impl<T> Default for As<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<R, T: FromRow> Columns<R> for As<T> {
+    type Out = T;
+
+    fn names(&self, _: &mut Vec<&'static str>) {}
+
+    fn read(&self, row: &Row<'_>, _: &mut usize) -> rusqlite::Result<T> {
+        T::from_row(row)
+    }
+}
+
 // ============================================================================
 // Select
 // ============================================================================
 
 /// `SELECT <columns> FROM <R> WHERE .. ORDER BY .. LIMIT ..`, read as `C::Out`.
 /// Built by [`TableDef::select`].
+///
+/// ```
+/// # use tandem_schema::*;
+/// # pub struct Media;
+/// # impl Media {
+/// #     pub const ID: Col<Media, String> = Col::new("id");
+/// #     pub const KIND: Col<Media, i64> = Col::new("kind");
+/// #     pub const TITLE: Col<Media, String> = Col::new("title");
+/// # }
+/// # impl TableDef for Media {
+/// #     fn table_def() -> Table {
+/// #         let t = Table::new("media").with(Media::ID).with(Media::KIND);
+/// #         t.with(Media::TITLE).primary_key(Media::ID)
+/// #     }
+/// # }
+/// let page = Media::select((Media::ID, Media::TITLE))
+///     .filter(Media::KIND.eq(0))
+///     .order_by(Media::TITLE.asc())
+///     .order_by(Media::ID.desc()) // then by
+///     .limit(20)
+///     .offset(40);
+/// let (sql, params) = page.sql();
+/// assert_eq!(
+///     sql,
+///     r#"SELECT "id", "title" FROM "media" WHERE "kind" = ? ORDER BY "title" ASC, "id" DESC LIMIT 20 OFFSET 40"#
+/// );
+/// assert_eq!(params.len(), 1);
+/// ```
+///
+/// Then read it as every row, exactly one, or one if any:
+///
+/// ```
+/// # use tandem_schema::*;
+/// # pub struct Media;
+/// # impl Media {
+/// #     pub const ID: Col<Media, String> = Col::new("id");
+/// #     pub const KIND: Col<Media, i64> = Col::new("kind");
+/// #     pub const TITLE: Col<Media, String> = Col::new("title");
+/// # }
+/// # impl TableDef for Media {
+/// #     fn table_def() -> Table {
+/// #         let t = Table::new("media").with(Media::ID).with(Media::KIND);
+/// #         t.with(Media::TITLE).primary_key(Media::ID)
+/// #     }
+/// # }
+/// # let db = rusqlite::Connection::open_in_memory()?;
+/// # db.execute_batch(&Sql::create_table(&Media::table_def()))?;
+/// for (id, title) in [("m1", "Alien"), ("m2", "Blade")] {
+///     Media::insert(&db, [Media::ID.set(id), Media::KIND.set(0), Media::TITLE.set(title)])?;
+/// }
+/// let titles: Vec<String> = Media::select(Media::TITLE).order_by(Media::TITLE.asc()).all(&db)?;
+/// assert_eq!(titles, ["Alien", "Blade"]);
+///
+/// let alien: String = Media::select(Media::TITLE).filter(Media::ID.eq("m1")).one(&db)?;
+/// assert_eq!(alien, "Alien");
+///
+/// // `one` errors when nothing matches; `optional` says `None`.
+/// let missing = Media::select(Media::TITLE).filter(Media::ID.eq("zz"));
+/// assert!(matches!(missing.one(&db), Err(rusqlite::Error::QueryReturnedNoRows)));
+/// assert_eq!(missing.optional(&db)?, None);
+/// # Ok::<(), rusqlite::Error>(())
+/// ```
 #[must_use = "a Select does nothing until `.all(db)`, `.one(db)` or `.optional(db)`"]
 pub struct Select<R, C> {
     cols: C,
@@ -115,12 +207,13 @@ impl<R: TableDef, C: Columns<R>> Select<R, C> {
     pub fn sql(&self) -> (String, &[rusqlite::types::Value]) {
         let mut names = vec![];
         self.cols.names(&mut names);
-        let cols: Vec<String> = names.iter().map(|c| quote_ident(c)).collect();
-        let mut sql = format!(
-            "SELECT {} FROM {}",
-            cols.join(", "),
-            quote_ident(&R::table_name())
-        );
+        let cols = if names.is_empty() {
+            "*".to_string()
+        } else {
+            let quoted: Vec<String> = names.iter().map(|c| quote_ident(c)).collect();
+            quoted.join(", ")
+        };
+        let mut sql = format!("SELECT {cols} FROM {}", quote_ident(&R::table_name()));
         if let Some(f) = &self.filter {
             sql += &format!(" WHERE {}", f.sql);
         }
@@ -226,15 +319,33 @@ pub(crate) fn delete<R: TableDef>(db: &Connection, filter: Filter) -> rusqlite::
 /// A type a result row reads into, for hand-written SQL (joins, aggregates).
 /// Read columns by name, so the SELECT list's order doesn't matter:
 ///
-/// ```ignore
-/// impl FromRow for Movie {
-///     fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
-///         Ok(Movie { id: r.get("id")?, title: r.get("title")? })
+/// ```
+/// use tandem_schema::rusqlite::{Connection, Row};
+/// use tandem_schema::{ConnExt, FromRow};
+///
+/// struct Count {
+///     kind: i64,
+///     n: i64,
+/// }
+///
+/// impl FromRow for Count {
+///     fn from_row(r: &Row<'_>) -> tandem_schema::rusqlite::Result<Self> {
+///         Ok(Count { kind: r.get("kind")?, n: r.get("n")? })
 ///     }
 /// }
+///
+/// let db = Connection::open_in_memory()?;
+/// db.execute_batch("CREATE TABLE media (kind INTEGER); INSERT INTO media VALUES (0), (0), (1);")?;
+///
+/// let counts: Vec<Count> =
+///     db.query_as("SELECT count(*) AS n, kind FROM media GROUP BY kind ORDER BY kind", [])?;
+/// let counts: Vec<(i64, i64)> = counts.iter().map(|c| (c.kind, c.n)).collect();
+/// assert_eq!(counts, [(0, 2), (1, 1)]);
+/// # Ok::<(), tandem_schema::rusqlite::Error>(())
 /// ```
 ///
 /// Tuples of plain values read by position: `db.query_as::<(String, i64)>(..)`.
+/// A `table!` struct reads by name, so `SELECT *` works for it.
 pub trait FromRow: Sized {
     fn from_row(row: &Row<'_>) -> rusqlite::Result<Self>;
 }
@@ -257,7 +368,32 @@ tuple_from_row!(A 0, B 1, C 2, D 3, E 4, F 5);
 tuple_from_row!(A 0, B 1, C 2, D 3, E 4, F 5, G 6);
 tuple_from_row!(A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 
-/// Query helpers on a connection (and so on a transaction).
+/// Query helpers on a connection (and so on a transaction, which derefs to one).
+/// Parameters are rusqlite's: `[]`, `[a]`, `(a, b)`, or `params![..]`.
+///
+/// ```
+/// use tandem_schema::ConnExt;
+/// use tandem_schema::rusqlite::Connection;
+///
+/// let mut db = Connection::open_in_memory()?;
+/// db.execute_batch(
+///     "CREATE TABLE media (id TEXT, title TEXT, kind INTEGER);
+///      INSERT INTO media VALUES ('m1', 'Alien', 0), ('m2', 'Blade', 1);",
+/// )?;
+///
+/// let tx = db.transaction()?;
+/// let rows: Vec<(String, i64)> = tx.query_as("SELECT title, kind FROM media ORDER BY id", [])?;
+/// assert_eq!(rows, [("Alien".into(), 0), ("Blade".into(), 1)]);
+///
+/// let (title,): (String,) = tx.query_one_as("SELECT title FROM media WHERE id = ?", ["m2"])?;
+/// assert_eq!(title, "Blade");
+///
+/// let none: Option<(String,)> =
+///     tx.query_opt_as("SELECT title FROM media WHERE id = ?1 AND kind = ?2", ("m2", 0))?;
+/// assert!(none.is_none());
+/// tx.commit()?;
+/// # Ok::<(), tandem_schema::rusqlite::Error>(())
+/// ```
 pub trait ConnExt {
     /// Every row, as `T`.
     fn query_as<T: FromRow>(&self, sql: &str, params: impl Params) -> rusqlite::Result<Vec<T>>;

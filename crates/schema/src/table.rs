@@ -1,5 +1,43 @@
 use crate::types::*;
 
+/// A table's definition: what `CREATE TABLE` says, plus what SQLite doesn't
+/// keep (each column's JSON and TypeScript meaning). Usually built in
+/// [`TableDef::table_def`](crate::TableDef::table_def) from column constants;
+/// it can also be built from names and types alone:
+///
+/// ```
+/// use tandem_schema::{Column, Sql, Table};
+///
+/// let plays = Table::new("plays")
+///     .column::<String>("user_id")
+///     .column::<String>("media_id")
+///     .column::<Option<i64>>("seconds") // nullable, because `Option`
+///     .with(Column::of::<i64>("count").default("1")) // an SQL default, as written
+///     .primary_key(("user_id", "media_id")); // a composite key
+///
+/// assert_eq!(
+///     Sql::create_table(&plays),
+///     r#"CREATE TABLE IF NOT EXISTS "plays" (
+///   "user_id" TEXT NOT NULL,
+///   "media_id" TEXT NOT NULL,
+///   "seconds" INTEGER,
+///   "count" INTEGER NOT NULL DEFAULT 1,
+///   PRIMARY KEY ("user_id", "media_id")
+/// );"#
+/// );
+/// ```
+///
+/// It serializes (it's what `Migrate` records), so a
+/// definition can be stored, diffed or sent:
+///
+/// ```
+/// # #[cfg(feature = "json")] {
+/// # use tandem_schema::Table;
+/// let t = Table::new("media").column::<String>("id").primary_key("id");
+/// let json = serde_json::to_string(&t).unwrap();
+/// assert_eq!(serde_json::from_str::<Table>(&json).unwrap(), t);
+/// # }
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Table {
     pub name: String,
@@ -7,9 +45,34 @@ pub struct Table {
     pub pk: Key,
 }
 
+/// A primary key's columns, in order. Anything naming columns converts:
+///
+/// ```
+/// # use tandem_schema::{Col, Key};
+/// # struct Pair;
+/// const LEFT: Col<Pair, i64> = Col::new("left");
+/// const RIGHT: Col<Pair, i64> = Col::new("right");
+///
+/// let key = Key(vec!["left".into(), "right".into()]);
+/// assert_eq!(Key::from((LEFT, RIGHT)), key); // a tuple of columns
+/// assert_eq!(Key::from(["left", "right"]), key); // an array of names
+/// assert_eq!(Key::from(LEFT), Key(vec!["left".into()])); // one column
+/// ```
 #[derive(Clone, Default, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Key(pub Vec<String>);
 
+/// One column's definition. From a column constant (`Media::TITLE.into()`),
+/// a Rust type ([`Column::of`]), or a name and storage class with no
+/// Rust type behind it:
+///
+/// ```
+/// # use tandem_schema::{Column, Logical, Ty};
+/// let raw = Column::from(("blob", Ty::BLOB)); // NOT NULL, plain
+/// assert_eq!((raw.ty, raw.nullable), (Ty::BLOB, false));
+///
+/// let flag = Column::of::<Option<bool>>("flag");
+/// assert_eq!((flag.ty, flag.nullable, flag.logical), (Ty::INTEGER, true, Logical::Bool));
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Column {
     pub name: String,
@@ -50,6 +113,7 @@ impl Table {
         self.with(Column::of::<T>(name))
     }
 
+    /// The primary key: a column, a name, or a tuple or array of them. See [`Key`].
     pub fn primary_key(mut self, key: impl Into<Key>) -> Self {
         self.pk = key.into();
         self
@@ -73,11 +137,22 @@ impl Column {
         }
     }
 
+    /// Override whether it takes `NULL`. Prefer `Option<T>`, which also
+    /// types the column's reads.
     pub fn nullable(mut self, n: bool) -> Self {
         self.nullable = n;
         self
     }
 
+    /// An SQL default, written into the DDL as is: `"0"`, `"'draft'"`,
+    /// `"(unixepoch())"`. For a typed value, quoted for you, use
+    /// [`Col::default`](crate::Col::default).
+    ///
+    /// ```
+    /// # use tandem_schema::{Column, Sql, Table};
+    /// let t = Table::new("t").with(Column::of::<i64>("at").default("(unixepoch())"));
+    /// assert!(Sql::create_table(&t).contains(r#""at" INTEGER NOT NULL DEFAULT (unixepoch())"#));
+    /// ```
     pub fn default(mut self, n: impl Into<String>) -> Self {
         self.default = Some(n.into());
         self

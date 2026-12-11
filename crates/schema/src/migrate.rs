@@ -7,11 +7,33 @@
 //! describes: a crash mid-migration rolls back both, and every database (the
 //! server's, each browser's OPFS copy) carries its own.
 //!
-//! ```ignore
-//! pub fn migrate(db: &Connection) -> Result<()> {
-//!     Schema::new().with::<Media>().with::<Doc>().migrate(db)?;
+//! ```
+//! use tandem_schema::rusqlite::Connection;
+//! use tandem_schema::{Change, Migrate, Table, TableDef};
+//!
+//! struct Media;
+//! impl TableDef for Media {
+//!     fn table_def() -> Table {
+//!         Table::new("media").column::<String>("id").primary_key("id")
+//!     }
+//! }
+//!
+//! fn migrate(db: &Connection) -> Result<(), tandem_schema::MigrateError> {
+//!     let m = Migrate::new().with::<Media>().migrate(db)?;
+//!     for (table, change) in &m.changes {
+//!         println!("{table}: {change:?}");
+//!     }
 //!     Ok(())
 //! }
+//!
+//! let db = Connection::open_in_memory()?;
+//! migrate(&db)?; // media: Created
+//! migrate(&db)?; // nothing: the record says it matches
+//!
+//! // The record is a table like any other.
+//! let recorded: String = db.query_row("SELECT name FROM _tandem_schema", [], |r| r.get(0))?;
+//! assert_eq!(recorded, "media");
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use std::collections::{BTreeMap, HashSet};
@@ -23,13 +45,71 @@ use crate::{Column, Key, Sql, Table, TableDef, Ty, quote_ident};
 
 const RECORD: &str = "_tandem_schema";
 
-/// The tables an app declares, in creation order.
+/// The tables an app declares, in creation order. Change a declaration and
+/// migrate again; each table gets the least it needs:
+///
+/// ```
+/// use tandem_schema::rusqlite::Connection;
+/// use tandem_schema::{Change, Migrate, Table};
+///
+/// let db = Connection::open_in_memory()?;
+/// let migrate = |t: &Table| {
+///     let mut m = Migrate::new();
+///     m.with_table(t.clone());
+///     m.migrate(&db)
+/// };
+///
+/// let v1 = Table::new("media")
+///     .column::<String>("id")
+///     .column::<String>("title")
+///     .primary_key("id");
+/// assert_eq!(migrate(&v1)?.changes, [("media".to_string(), Change::Created)]);
+/// db.execute("INSERT INTO media (id, title) VALUES ('m1', 'Alien')", [])?;
+///
+/// // Appended a nullable column: `ADD COLUMN`, rows untouched.
+/// let v2 = v1.clone().column::<Option<String>>("note");
+/// assert_eq!(
+///     migrate(&v2)?.changes,
+///     [("media".to_string(), Change::Added(vec!["note".into()]))]
+/// );
+///
+/// // Dropped a column: rebuilt, the other columns' data copied over.
+/// let v3 = Table::new("media")
+///     .column::<String>("id")
+///     .column::<Option<String>>("note")
+///     .primary_key("id");
+/// assert_eq!(
+///     migrate(&v3)?.changes,
+///     [("media".to_string(), Change::Rebuilt { dropped: vec!["title".into()] })]
+/// );
+/// let id: String = db.query_row("SELECT id FROM media", [], |r| r.get(0))?;
+/// assert_eq!(id, "m1");
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Default, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Migrate {
     tables: Vec<Table>,
 }
 
-/// What [`Schema::migrate`] changed.
+/// What [`Migrate::migrate`] changed.
+///
+/// ```
+/// # use tandem_schema::rusqlite::Connection;
+/// # use tandem_schema::{Migrate, Table};
+/// let db = Connection::open_in_memory()?;
+/// let mut both = Migrate::new();
+/// both.with_table(Table::new("media").column::<String>("id"));
+/// both.with_table(Table::new("old_notes").column::<String>("id"));
+/// both.migrate(&db)?;
+///
+/// // `old_notes` is no longer declared: reported, not dropped.
+/// let mut one = Migrate::new();
+/// one.with_table(Table::new("media").column::<String>("id"));
+/// let m = one.migrate(&db)?;
+/// assert!(m.is_empty());
+/// assert_eq!(m.orphans, ["old_notes"]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Migration {
     /// Tables whose `CREATE TABLE` changed, in declaration order.
@@ -46,11 +126,12 @@ impl Migration {
     }
 }
 
+/// How one table changed. See [`Migrate`] for each in action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
     /// Didn't exist; created.
     Created,
-    /// Existed with no record (made before `Schema`, say) and already matched.
+    /// Existed with no record (made before `Migrate`, say) and already matched.
     Adopted,
     /// These columns were appended with `ADD COLUMN`.
     Added(Vec<String>),
@@ -59,6 +140,31 @@ pub enum Change {
     Rebuilt { dropped: Vec<String> },
 }
 
+/// Why a migration didn't happen. Each leaves the database as it was:
+/// the tables, the record and whatever `migrate_with` ran roll back together.
+///
+/// ```
+/// use tandem_schema::rusqlite::Connection;
+/// use tandem_schema::{Column, Migrate, MigrateError, Table};
+///
+/// let db = Connection::open_in_memory()?;
+/// let migrate = |t: Table| {
+///     let mut m = Migrate::new();
+///     m.with_table(t);
+///     m.migrate(&db)
+/// };
+/// let v1 = Table::new("media").column::<String>("id");
+/// migrate(v1.clone())?;
+/// db.execute("INSERT INTO media (id) VALUES ('m1')", [])?;
+///
+/// // NOT NULL with no default: nothing to fill the existing row's `kind` with.
+/// let err = migrate(v1.clone().column::<i64>("kind")).unwrap_err();
+/// assert!(matches!(err, MigrateError::NeedsDefault { ref column, .. } if column == "kind"));
+///
+/// // With one, it's added.
+/// migrate(v1.with(Column::of::<i64>("kind").default("0")))?;
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug)]
 pub enum MigrateError {
     Sql(rusqlite::Error),
@@ -130,11 +236,14 @@ impl Migrate {
         Self::default()
     }
 
+    /// Declare `T`'s table; tables are created in the order declared.
     pub fn with<T: TableDef>(mut self) -> Self {
         self.with_table(T::table_def());
         self
     }
 
+    /// Declare a table from its definition, for one with no `TableDef`
+    /// (built at runtime, or registered by a library).
     pub fn with_table(&mut self, table: Table) {
         self.tables.push(table);
     }
@@ -157,6 +266,27 @@ impl Migrate {
     /// commits: for what hangs off the tables (sync's triggers, which a
     /// rebuild drops). Other connections never see the tables migrated
     /// without it. If `after` fails, nothing is committed.
+    ///
+    /// ```
+    /// # use tandem_schema::rusqlite::Connection;
+    /// # use tandem_schema::{Migrate, MigrateError, Table};
+    /// let db = Connection::open_in_memory()?;
+    /// let mut m = Migrate::new();
+    /// m.with_table(Table::new("media").column::<String>("id").column::<String>("title"));
+    ///
+    /// // Indexes: `IF NOT EXISTS`, since `after` runs on every migrate.
+    /// m.migrate_with(&db, |tx| {
+    ///     tx.execute_batch("CREATE INDEX IF NOT EXISTS media_title ON media (title)")
+    /// })?;
+    ///
+    /// // A failing `after` rolls the whole migration back.
+    /// let fresh = Connection::open_in_memory()?;
+    /// let err = m.migrate_with(&fresh, |_| Err("no")).unwrap_err();
+    /// assert!(matches!(err, MigrateError::After(_)));
+    /// let tables: i64 = fresh.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+    /// assert_eq!(tables, 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn migrate_with<E>(
         &self,
         db: &Connection,

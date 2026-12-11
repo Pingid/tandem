@@ -3,6 +3,14 @@ use super::{Column, Table, Ty};
 use std::fmt::Write as _;
 
 impl Table {
+    /// The column named `name`.
+    ///
+    /// ```
+    /// # use tandem_schema::{Table, Ty};
+    /// let t = Table::new("media").column::<i64>("kind");
+    /// assert_eq!(t.col("kind").map(|c| c.ty), Some(Ty::INTEGER));
+    /// assert!(t.col("nope").is_none());
+    /// ```
     pub fn col(&self, name: &str) -> Option<&Column> {
         self.columns.iter().find(|c| c.name == name)
     }
@@ -10,6 +18,14 @@ impl Table {
     /// Whether `self` and `other` have the same `CREATE TABLE`. Ignores what
     /// SQLite never sees (`logical`, `ts`), so changing a column's JSON or
     /// TypeScript type doesn't rebuild its table.
+    ///
+    /// ```
+    /// # use tandem_schema::Table;
+    /// let flag = Table::new("t").column::<i64>("flag");
+    /// let as_bool = Table::new("t").column::<bool>("flag"); // still INTEGER NOT NULL
+    /// assert!(flag.same_ddl(&as_bool));
+    /// assert_ne!(flag, as_bool); // but no longer equal: `logical` changed
+    /// ```
     pub fn same_ddl(&self, other: &Table) -> bool {
         self.name == other.name
             && self.pk == other.pk
@@ -38,9 +54,13 @@ impl Column {
     }
 }
 
+/// SQL text from table definitions: `CREATE`, `DROP`, and the statements
+/// that turn one definition of a table into another.
 pub struct Sql;
 
 impl Sql {
+    /// `CREATE TABLE IF NOT EXISTS`, with the primary key, `NOT NULL`s and
+    /// defaults. See [`Table`] for an example.
     pub fn create_table(table: &Table) -> String {
         let mut defs: Vec<String> = table.columns.iter().map(Sql::column_definition).collect();
 
@@ -82,8 +102,35 @@ impl Sql {
     /// Run them in one transaction, with foreign keys off: SQLite ignores
     /// `PRAGMA foreign_keys` inside a transaction, and with them on, dropping
     /// the old table deletes (or cascades) into rows that reference it.
-    /// [`crate::Schema::migrate`] does both. A rebuild also drops the table's
+    /// `Migrate::migrate` does both. A rebuild also drops the table's
     /// indexes and triggers; recreate them after (sync's `api.install` does).
+    ///
+    /// ```
+    /// # use tandem_schema::{Sql, Table};
+    /// let v1 = Table::new("media").column::<String>("id").primary_key("id");
+    ///
+    /// // Appending a nullable column (or one with a default): ADD COLUMN.
+    /// let v2 = v1.clone().column::<Option<String>>("note");
+    /// assert_eq!(
+    ///     Sql::migrate_table(&v1, &v2),
+    ///     [r#"ALTER TABLE "media" ADD COLUMN "note" TEXT;"#]
+    /// );
+    ///
+    /// // Anything else, like dropping it again: a rebuild that keeps `id`.
+    /// let back = Sql::migrate_table(&v2, &v1);
+    /// assert!(back[0].starts_with(r#"CREATE TABLE IF NOT EXISTS "_migrate_new_media""#));
+    /// assert_eq!(
+    ///     back[1..],
+    ///     [
+    ///         r#"INSERT INTO "_migrate_new_media" ("id") SELECT "id" FROM "media";"#,
+    ///         r#"DROP TABLE IF EXISTS "media";"#,
+    ///         r#"ALTER TABLE "_migrate_new_media" RENAME TO "media";"#,
+    ///     ]
+    /// );
+    ///
+    /// // The same table: nothing.
+    /// assert!(Sql::migrate_table(&v1, &v1).is_empty());
+    /// ```
     pub fn migrate_table(from: &Table, target: &Table) -> Vec<String> {
         if from.same_ddl(target) {
             return Vec::new();
@@ -172,7 +219,14 @@ impl Sql {
     }
 }
 
-/// Quote an SQL identifier: `"name"`.
+/// Quote an SQL identifier: `"name"`. Safe for any name, keywords and
+/// quotes included.
+///
+/// ```
+/// # use tandem_schema::quote_ident;
+/// assert_eq!(quote_ident("order"), r#""order""#);
+/// assert_eq!(quote_ident(r#"say "hi""#), r#""say ""hi""""#);
+/// ```
 pub fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }

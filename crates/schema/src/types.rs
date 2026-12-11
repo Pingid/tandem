@@ -68,6 +68,42 @@ impl<T> MaybeTs for T {}
 /// A Rust type a column can hold: `String`, `i64`, `bool`, `Option<T>`,
 /// `Json<T>`... It reads and binds through rusqlite as itself, so a column of
 /// `T` is read with `row.get::<_, T>(..)` and bound as `&T`.
+///
+/// Your own types can be columns too: implement rusqlite's `FromSql` and
+/// `ToSql`, then this. `Option<YourType>` then works as a nullable column.
+///
+/// ```
+/// use tandem_schema::rusqlite::types::{FromSql, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+/// use tandem_schema::{Col, ColumnType, Table, Ty};
+///
+/// /// Seconds since the epoch.
+/// #[derive(Clone, Copy, Debug, PartialEq)]
+/// struct Secs(i64);
+///
+/// impl FromSql for Secs {
+///     fn column_result(v: ValueRef<'_>) -> FromSqlResult<Self> {
+///         i64::column_result(v).map(Secs)
+///     }
+/// }
+/// impl ToSql for Secs {
+///     fn to_sql(&self) -> tandem_schema::rusqlite::Result<ToSqlOutput<'_>> {
+///         self.0.to_sql()
+///     }
+/// }
+/// impl ColumnType for Secs {
+///     const TY: Ty = Ty::INTEGER;
+///     type Ts = i64; // a `number` in TypeScript
+/// }
+///
+/// struct Play;
+/// const AT: Col<Play, Secs> = Col::new("at");
+/// const ENDED: Col<Play, Option<Secs>> = Col::new("ended");
+///
+/// let t = Table::new("plays").with(AT).with(ENDED);
+/// assert_eq!(t.col("ended").map(|c| (c.ty, c.nullable)), Some((Ty::INTEGER, true)));
+/// let since = AT.gte(Secs(1_700_000_000));
+/// assert_eq!(since.sql, r#""at" >= ?"#);
+/// ```
 pub trait ColumnType: FromSql + ToSql {
     /// Storage class in `CREATE TABLE`.
     const TY: Ty;
